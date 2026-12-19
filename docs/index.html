@@ -56,7 +56,7 @@
     .docs-sidebar::-webkit-scrollbar { display: none; }
 
     html {
-      scroll-behavior: smooth;
+      scroll-behavior: auto;
       font-size: var(--base-size);
       background: var(--bg);
       color: var(--ink);
@@ -167,6 +167,7 @@
       transition: color 140ms ease, background 140ms ease;
     }
     .nav-links a:hover { color: var(--ink); background: var(--surface); }
+    .nav-links a.nav-active { color: var(--green); background: var(--surface); }
 
     .topbar-actions {
       display: flex;
@@ -1107,6 +1108,7 @@
     </div>
   </footer>
 
+  <script src="https://cdn.jsdelivr.net/npm/lenis@1.1.18/dist/lenis.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/gsap.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/ScrollTrigger.min.js"></script>
   <script>
@@ -1171,6 +1173,7 @@
       ];
 
       const beatEls = document.querySelectorAll('.story-beat');
+      let lastBeatRendered = -1;
       function renderStoryBeat(idx) {
         beatEls.forEach((b, i) => b.classList.toggle('active', i === idx));
         const d = STORY_BEATS[idx];
@@ -1178,6 +1181,10 @@
         document.getElementById('storyBadCode').textContent = d.bad;
         document.getElementById('storyGoodCode').textContent = d.good;
         document.getElementById('storyPanelNote').textContent = d.note;
+        if (lastBeatRendered !== idx && window.gsap && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          gsap.fromTo('#storyPanel .story-code-split', { opacity: 0.55, y: 6 }, { opacity: 1, y: 0, duration: 0.28, ease: 'power2.out', clearProps: 'transform,opacity' });
+        }
+        lastBeatRendered = idx;
       }
       beatEls.forEach((b, i) => b.addEventListener('click', () => renderStoryBeat(i)));
       renderStoryBeat(0);
@@ -1609,6 +1616,9 @@
         document.getElementById('benchDetailText').textContent = sel.detail;
         document.getElementById('benchCopyCmd').setAttribute('data-cmd', sel.cmd);
         document.getElementById('benchCopyCmd').textContent = 'COPY: ' + sel.cmd;
+        if (window.gsap && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          gsap.fromTo('#benchBars .bar-fill', { scaleX: 0 }, { scaleX: 1, transformOrigin: 'left center', duration: 0.55, stagger: 0.08, ease: 'power2.out', clearProps: 'transform' });
+        }
       }
       renderBench();
       document.getElementById('benchCopyCmd').addEventListener('click', function () {
@@ -1792,8 +1802,41 @@
         copyText(doc.md, this);
       });
 
+      let lenis = null;
+      const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (window.Lenis && !reducedMotion) {
+        lenis = new Lenis({
+          duration: 1.15,
+          easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
+          smoothWheel: true,
+        });
+      }
+
+      document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
+        anchor.addEventListener('click', (e) => {
+          const id = anchor.getAttribute('href');
+          if (!id || id === '#') return;
+          const target = id === '#top' ? document.body : document.querySelector(id);
+          if (!target) return;
+          e.preventDefault();
+          if (lenis) {
+            lenis.scrollTo(target, { offset: id === '#top' ? 0 : -64 });
+          } else {
+            target.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+          }
+        });
+      });
+
       if (window.gsap && window.ScrollTrigger) {
         gsap.registerPlugin(ScrollTrigger);
+
+        if (lenis) {
+          lenis.on('scroll', ScrollTrigger.update);
+          gsap.ticker.add((time) => lenis.raf(time * 1000));
+          gsap.ticker.lagSmoothing(0);
+        }
+
         const mm = gsap.matchMedia();
 
         mm.add('(prefers-reduced-motion: no-preference)', () => {
@@ -1815,7 +1858,7 @@
             opacity: 0,
             y: 20,
             duration: 0.6,
-            delay: 0.15,
+            delay: 0.14,
             ease: 'power2.out',
             clearProps: 'transform,opacity'
           });
@@ -1824,17 +1867,17 @@
             y: 14,
             duration: 0.45,
             stagger: 0.06,
-            delay: 0.25,
+            delay: 0.22,
             ease: 'power2.out',
             clearProps: 'transform,opacity'
           });
 
           document.querySelectorAll('section.band').forEach((sec) => {
-            const targets = sec.querySelectorAll('.sec-head, .sec-sub');
-            if (targets.length) {
-              gsap.from(targets, {
+            const headTargets = sec.querySelectorAll('.sec-head, .sec-sub');
+            if (headTargets.length) {
+              gsap.from(headTargets, {
                 opacity: 0,
-                y: 16,
+                y: 18,
                 duration: 0.5,
                 stagger: 0.08,
                 ease: 'power2.out',
@@ -1844,13 +1887,60 @@
             }
           });
 
+          gsap.from('.pipe-node', {
+            opacity: 0,
+            y: 16,
+            duration: 0.42,
+            stagger: 0.05,
+            ease: 'power2.out',
+            clearProps: 'transform,opacity',
+            scrollTrigger: { trigger: '#pipelineGrid', start: 'top 84%', once: true }
+          });
+
+          gsap.from('#simulator .panel', {
+            opacity: 0,
+            y: 18,
+            duration: 0.48,
+            stagger: 0.1,
+            ease: 'power2.out',
+            clearProps: 'transform,opacity',
+            scrollTrigger: { trigger: '#simulator .sim-grid', start: 'top 85%', once: true }
+          });
+
+          gsap.from('#benchmarks .bar-fill', {
+            scaleX: 0,
+            transformOrigin: 'left center',
+            duration: 0.65,
+            stagger: 0.1,
+            ease: 'power2.out',
+            clearProps: 'transform',
+            scrollTrigger: { trigger: '#benchBars', start: 'top 88%', once: true }
+          });
+
           beatEls.forEach((beat, idx) => {
             ScrollTrigger.create({
               trigger: beat,
-              start: 'top 58%',
-              end: 'bottom 42%',
+              start: 'top 56%',
+              end: 'bottom 44%',
               onEnter: () => renderStoryBeat(idx),
               onEnterBack: () => renderStoryBeat(idx)
+            });
+          });
+
+          const navLinks = Array.from(document.querySelectorAll('.nav-links a[href^="#"]'));
+          navLinks.forEach((link) => {
+            const target = document.querySelector(link.getAttribute('href'));
+            if (!target) return;
+            ScrollTrigger.create({
+              trigger: target,
+              start: 'top 45%',
+              end: 'bottom 45%',
+              onToggle: (self) => {
+                if (self.isActive) {
+                  navLinks.forEach((l) => l.classList.remove('nav-active'));
+                  link.classList.add('nav-active');
+                }
+              }
             });
           });
         });
@@ -1858,6 +1948,9 @@
         if (document.fonts && document.fonts.ready) {
           document.fonts.ready.then(() => ScrollTrigger.refresh());
         }
+      } else if (lenis) {
+        function raf(time) { lenis.raf(time); requestAnimationFrame(raf); }
+        requestAnimationFrame(raf);
       }
     })();
   </script>
