@@ -41,6 +41,8 @@ jobs:
         run: npm run test:fuzz
 
       - name: Run nanosecond benchmark gate
+        env:
+          SCOPEMW_BENCH_ASYNC_BUDGET_NS: '6000'
         run: npm run bench
 
       - name: Run head-to-head competitor security & latency harness
