@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18, 20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install devDependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build dual ESM + CJS
+        run: npm run build
+
+      - name: Run unit test suite
+        run: npm run test:unit
+
+      - name: Run real-engine integration tests
+        run: npm run test:integration
+
+      - name: Run adversarial fuzzing & memory safety suite
+        run: npm run test:fuzz
+
+      - name: Run nanosecond benchmark gate
+        run: npm run bench
+
+      - name: Run head-to-head competitor security & latency harness
+        run: npm run bench:compare
+
+      - name: Run ESM + CJS tarball smoke test & size gate (< 25 KB)
+        run: npm run smoke

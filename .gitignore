@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.tgz
+.vercel/
+.DS_Store
+.env*
+LAUNCH_KIT.md

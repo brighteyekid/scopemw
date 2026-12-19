@@ -1,0 +1,168 @@
+{
+  "name": "scopemw",
+  "version": "0.1.0",
+  "description": "Zero-dependency runtime multi-tenant isolation & BOLA/IDOR guard for Prisma, Drizzle, and Node.js.",
+  "keywords": [
+    "multi-tenant",
+    "tenant-isolation",
+    "bola",
+    "idor",
+    "owasp",
+    "prisma",
+    "drizzle",
+    "rls",
+    "security",
+    "middleware",
+    "asynclocalstorage",
+    "zero-dependency"
+  ],
+  "homepage": "https://github.com/brighteyekid/scopemw#readme",
+  "bugs": {
+    "url": "https://github.com/brighteyekid/scopemw/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brighteyekid/scopemw.git"
+  },
+  "license": "MIT",
+  "author": "Chandra Bhayal (https://github.com/brighteyekid)",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./prisma": {
+      "import": {
+        "types": "./dist/esm/adapters/prisma.d.ts",
+        "default": "./dist/esm/adapters/prisma.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/prisma.d.ts",
+        "default": "./dist/cjs/adapters/prisma.js"
+      }
+    },
+    "./drizzle": {
+      "import": {
+        "types": "./dist/esm/adapters/drizzle.d.ts",
+        "default": "./dist/esm/adapters/drizzle.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/drizzle.d.ts",
+        "default": "./dist/cjs/adapters/drizzle.js"
+      }
+    },
+    "./http": {
+      "import": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/esm/adapters/http.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/cjs/adapters/http.js"
+      }
+    },
+    "./express": {
+      "import": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/esm/adapters/http.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/cjs/adapters/http.js"
+      }
+    },
+    "./fastify": {
+      "import": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/esm/adapters/http.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/cjs/adapters/http.js"
+      }
+    },
+    "./hono": {
+      "import": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/esm/adapters/http.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/cjs/adapters/http.js"
+      }
+    },
+    "./next": {
+      "import": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/esm/adapters/http.js"
+      },
+      "require": {
+        "types": "./dist/esm/adapters/http.d.ts",
+        "default": "./dist/cjs/adapters/http.js"
+      }
+    }
+  },
+  "files": [
+    "dist/esm",
+    "dist/cjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "build:esm": "tsc -p tsconfig.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json && node -e \"require('node:fs').writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }, null, 2) + '\\n')\"",
+    "build": "npm run clean && npm run build:esm && npm run build:cjs && node scripts/minify-dist.mjs",
+    "test:build": "tsc -p tsconfig.test.json",
+    "test": "npm run test:build && node --test dist/test/tests/*.test.js",
+    "bench": "npm run build && tsx bench/overhead.bench.ts",
+    "demo": "tsx examples/demo-attack.ts",
+    "smoke": "node scripts/smoke-pack.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run bench && npm run smoke",
+    "test:unit": "npm run test:build && node --test dist/test/tests/context.test.js dist/test/tests/guard.test.js dist/test/tests/prisma-attacks.test.js dist/test/tests/drizzle-rls.test.js dist/test/tests/http-adapters.test.js",
+    "test:integration": "npm run test:build && node --test dist/test/tests/integration-*.test.js",
+    "test:fuzz": "npm run test:build && node --test dist/test/tests/fuzz-*.test.js",
+    "bench:compare": "npm run build && tsx bench/compare.ts"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/express": "^5.0.6",
+    "@types/node": "^20.17.0",
+    "better-sqlite3": "^11.10.0",
+    "drizzle-orm": "^0.45.4",
+    "esbuild": "^0.28.2",
+    "express": "^5.3.0",
+    "fastify": "^5.12.10",
+    "hono": "^5.0.3",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@prisma/client": ">=5.0.0",
+    "drizzle-orm": ">=0.30.0"
+  },
+  "peerDependenciesMeta": {
+    "@prisma/client": {
+      "optional": true
+    },
+    "drizzle-orm": {
+      "optional": true
+    }
+  }
+}
