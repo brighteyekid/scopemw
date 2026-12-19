@@ -16,7 +16,7 @@
     "asynclocalstorage",
     "zero-dependency"
   ],
-  "homepage": "https://github.com/brighteyekid/scopemw#readme",
+  "homepage": "https://scopemw.vercel.app",
   "bugs": {
     "url": "https://github.com/brighteyekid/scopemw/issues"
   },

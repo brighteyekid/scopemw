@@ -56,7 +56,7 @@
 Measured on Node `v18.20.4` (10,000 warmup / 100,000 measured):
 
 - **Tests:** `111 / 111 PASS` (`19` suites, `0` failures)
-- **Packed Tarball:** `25,447 bytes` (`24.9 KB`, budget `<= 25,600 B`), `dependencies: {}`
+- **Packed Tarball:** `25,486 bytes` (`24.9 KB`, budget `<= 25,600 B`), `dependencies: {}`
 - **Security Matrix (`npm run bench:compare`):** `12 / 12` vectors blocked (`0/12` unprotected, `3/12` naive `$extends`)
 - **Microbenchmarks (`npm run bench`):**
   - `AsyncLocalStorage` lookup: `5 ns` median (`p95: 66 ns`, `p99: 69 ns`)
