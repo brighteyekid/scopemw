@@ -1,7 +1,7 @@
 # scopemw — Technical Documentation (`DOCUMENT.md`)
 
 **Package:** `scopemw` (`v0.1.0`) | **License:** MIT | **Runtime Dependencies:** `0` (`dependencies: {}`)
-**Packed Tarball:** `24.8 KB` (`25,346 B`) | **Test Suite:** `111 / 111 PASS` (`19` suites) | **Audit:** `0` vulnerabilities
+**Packed Tarball:** `24.9 KB` (`25,447 B`) | **Test Suite:** `111 / 111 PASS` (`19` suites) | **Audit:** `0` vulnerabilities
 
 `scopemw` is a zero-dependency runtime multi-tenant isolation and BOLA/IDOR guard for Prisma, Drizzle ORM, and Node.js. It binds every database operation to an immutable `AsyncLocalStorage` tenant context, inspects query ASTs for cross-tenant spoofing, rewrites queries fail-closed before SQL execution, and provides opt-in intra-tenant RBAC/actor isolation, closed-world foreign-key protection, and PostgreSQL RLS transaction binding.
 

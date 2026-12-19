@@ -1,5 +1,7 @@
 # scopemw
 
+[![CI](https://github.com/brighteyekid/scopemw/actions/workflows/ci.yml/badge.svg)](https://github.com/brighteyekid/scopemw/actions/workflows/ci.yml) · [Live Docs & Attack Simulator](https://scopemw.vercel.app) · [npm](https://www.npmjs.com/package/scopemw)
+
 Zero-dependency runtime multi-tenant isolation & BOLA/IDOR guard for Prisma, Drizzle, and Node.js.
 
 Enforces fail-closed cross-tenant isolation (Tenant A vs. Tenant B) with built-in intra-tenant RBAC/actor isolation (`actorField`, `createPolicyEvaluator`, `authorize`), closed-world foreign-key protection (`foreignKeyMap`, `strictForeignKeys`), graduated rollout (`modelModes`, `enforceOperations`), and governed `unsafeBypass()` (`allowBypass`, `allowedBypassActors`).
