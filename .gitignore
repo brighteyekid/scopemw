@@ -5,3 +5,4 @@ dist/
 .DS_Store
 .env*
 LAUNCH_KIT.md
+_launch_assets/
