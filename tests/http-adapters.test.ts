@@ -152,4 +152,38 @@ describe('HTTP framework adapters', () => {
 
     await assert.rejects(() => deleteInvoice({}, 'inv_123'), MissingScopeContextError);
   });
+
+  it('expressScopeMiddleware forwards errors raised after an async resolveTenant to next(err)', async () => {
+    const malformed = expressScopeMiddleware({
+      resolveTenant: async () => ({ tenantId: 'org_a', roles: 'admin' as unknown as string[] }),
+    });
+    const malformedErr = await new Promise<unknown>((resolve) => malformed({}, {}, resolve));
+    assert.ok(malformedErr instanceof MissingScopeContextError);
+
+    const boom = new Error('onMissing failed');
+    const throwing = expressScopeMiddleware({
+      resolveTenant: async () => null,
+      onMissing: () => {
+        throw boom;
+      },
+    });
+    assert.equal(await new Promise<unknown>((resolve) => throwing({}, {}, resolve)), boom);
+  });
+
+  it('fastifyScopeHook forwards errors raised after an async resolveTenant to done(err)', async () => {
+    const malformed = fastifyScopeHook({
+      resolveTenant: async () => ({ tenantId: 'org_a', roles: 'admin' as unknown as string[] }),
+    });
+    const malformedErr = await new Promise<unknown>((resolve) => malformed({}, {}, resolve));
+    assert.ok(malformedErr instanceof MissingScopeContextError);
+
+    const boom = new Error('onMissing failed');
+    const throwing = fastifyScopeHook({
+      resolveTenant: async () => null,
+      onMissing: () => {
+        throw boom;
+      },
+    });
+    assert.equal(await new Promise<unknown>((resolve) => throwing({}, {}, resolve)), boom);
+  });
 });

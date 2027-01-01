@@ -102,7 +102,8 @@ export function expressScopeMiddleware<
 
     // Synchronous fast path: zero microtask overhead when resolveTenant is sync
     if (isThenable(result)) {
-      result.then(finish, (err) => next(err));
+      // Second then(): a throw inside finish() must reach the framework, not become an unhandled rejection
+      result.then(finish).then(undefined, (err) => next(err));
     } else {
       finish(result);
     }
@@ -166,7 +167,8 @@ export function fastifyScopeHook<
     }
 
     if (isThenable(result)) {
-      result.then(finish, (err) => done(err instanceof Error ? err : new Error(String(err))));
+      // Second then(): a throw inside finish() must reach the framework, not become an unhandled rejection
+      result.then(finish).then(undefined, (err) => done(err instanceof Error ? err : new Error(String(err))));
     } else {
       finish(result);
     }
