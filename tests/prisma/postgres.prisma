@@ -1,0 +1,17 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../node_modules/.scopemw/postgres"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model RlsNote {
+  id       String @id
+  tenantId String @map("tenant_id")
+  body     String
+
+  @@map("rls_notes")
+}

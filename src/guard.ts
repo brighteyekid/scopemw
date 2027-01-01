@@ -1,4 +1,10 @@
-import { BypassAuditError, CrossTenantSpoofError, OwnershipMismatchError } from './errors.js';
+import {
+  BypassAuditError,
+  CrossTenantSpoofError,
+  MissingScopeContextError,
+  OwnershipMismatchError,
+} from './errors.js';
+import type { SchemaInfo, SchemaRelation } from './schema.js';
 import type {
   BypassMeta,
   PolicyCheckContext,
@@ -41,9 +47,12 @@ const NESTED_WRITE_VERBS = new Set([
   'disconnect',
 ]);
 
+const NOT_A_PLAIN_FILTER = 'Query filter must be a plain object; failing closed.';
+
 const RELATION_FILTER_VERBS = new Set(['is', 'isNot', 'some', 'every', 'none']);
 
-export const PG_SETTING_NAME_RE = /^[a-z_][a-z0-9_.]*$/i;
+/** Custom settings are always `namespace.name`; built-ins such as `role` or `search_path` must never match. */
+export const PG_SETTING_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 export interface SpoofCheckResult {
   readonly spoofed: boolean;
@@ -81,7 +90,17 @@ export interface GuardWriteOptions {
   readonly relationMap?: Readonly<Record<string, ResolvedRelationTarget>>;
   readonly config?: ResolvedScopeConfig;
   readonly maxDepth?: number;
+  /** Rows are plain column maps (Drizzle): never interpret a value as a nested relation write. */
+  readonly flat?: boolean;
+  /** The caller looks up rows behind root-level `set` and to-one `upsert` first (see `relationsToLookUp`). */
+  readonly lookups?: boolean;
   readonly onViolation?: (event: ViolationEvent) => void;
+}
+
+export interface NestedRelationOptions {
+  readonly model?: string;
+  readonly operation?: string;
+  readonly tracker?: NestedToOneTracker;
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -90,6 +109,107 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   }
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+/** Prisma values that are class instances but not containers: Decimal, DbNull/JsonNull, FieldRef, Skip. */
+function isAtomicInstance(value: object): boolean {
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.toFixed === 'function' ||
+    typeof v._getName === 'function' ||
+    (typeof v.modelName === 'string' &&
+      typeof v.typeName === 'string' &&
+      typeof v.name === 'string') ||
+    value.constructor?.name === 'Skip'
+  );
+}
+
+/**
+ * Reads caller-supplied query args exactly once into fresh plain objects, so getters, proxies and
+ * class instances cannot show one value to the guard and another to the ORM.
+ */
+export function materialize(value: unknown, ancestors: Set<object> = new Set()): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
+  if (value instanceof Date) return new Date(value.getTime());
+  const plain = isPlainObject(value);
+  if (!plain && !Array.isArray(value) && isAtomicInstance(value)) return value;
+  if (ancestors.has(value)) {
+    throw new CrossTenantSpoofError('Cyclic query arguments cannot be verified; failing closed.');
+  }
+  ancestors.add(value);
+  let out: unknown;
+  if (Array.isArray(value)) {
+    out = Array.from({ length: value.length }, (_, i) => materialize(value[i], ancestors));
+  } else {
+    const copy: Record<string, unknown> = {};
+    const source = value as Record<string, unknown>;
+    const keys = plain ? Object.keys(source) : enumerableKeys(source);
+    for (const key of keys) {
+      const item = materialize(source[key], ancestors);
+      if (key === '__proto__') {
+        // Plain assignment would set the prototype and hide the key from the spoof check.
+        Object.defineProperty(copy, key, { value: item, enumerable: true, configurable: true });
+      } else {
+        copy[key] = item;
+      }
+    }
+    out = copy;
+  }
+  ancestors.delete(value);
+  return out;
+}
+
+function enumerableKeys(value: object): string[] {
+  const keys: string[] = [];
+  // for..in on purpose: ORMs also read inherited properties of class instances.
+  for (const key in value) keys.push(key);
+  return keys;
+}
+
+/** One-level version of `materialize` for a single row: values are kept as they are. */
+function toPlainRow(row: unknown): Record<string, unknown> | undefined {
+  if (typeof row !== 'object' || row === null || Array.isArray(row)) return undefined;
+  if (isPlainObject(row)) return shallowCloneSafe(row);
+  const source = row as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of enumerableKeys(source)) {
+    if (!DANGEROUS_KEYS.has(key)) out[key] = source[key];
+  }
+  return out;
+}
+
+interface ViolationTarget {
+  readonly mode: ScopeMode;
+  readonly model?: string;
+  readonly operation?: string;
+  readonly onViolation?: (event: ViolationEvent) => void;
+}
+
+/** Reports a violation and, in enforce mode, throws. */
+function raise(
+  target: ViolationTarget,
+  code: 'CROSS_TENANT_SPOOF' | 'MISSING_CONTEXT',
+  message: string,
+  expectedTenantId?: string,
+  attemptedTenantId?: unknown
+): void {
+  const { mode, model, operation } = target;
+  target.onViolation?.({
+    code,
+    mode,
+    model,
+    operation,
+    expectedTenantId,
+    attemptedTenantId,
+    message,
+    stack: new Error().stack,
+  });
+  if (mode === 'enforce') {
+    const ErrorClass =
+      code === 'MISSING_CONTEXT' ? MissingScopeContextError : CrossTenantSpoofError;
+    throw new ErrorClass(message, { model, operation, expectedTenantId, attemptedTenantId });
+  }
 }
 
 function shallowCloneSafe(obj: Record<string, unknown>): Record<string, unknown> {
@@ -115,7 +235,10 @@ function toNormalizedSet(
   return set;
 }
 
-export function resolveScopeConfig(config: ScopeConfig = {}): ResolvedScopeConfig {
+export function resolveScopeConfig(
+  config: ScopeConfig = {},
+  schema?: SchemaInfo
+): ResolvedScopeConfig {
   const scopedModels = toNormalizedSet(config.scopedModels);
   const excludeModels = toNormalizedSet(config.excludeModels);
 
@@ -129,7 +252,7 @@ export function resolveScopeConfig(config: ScopeConfig = {}): ResolvedScopeConfi
     }
   }
 
-  const normalizedRelations: Record<string, ResolvedRelationTarget> = {};
+  const normalizedRelations: Record<string, ResolvedRelationTarget> = Object.create(null);
   if (config.relationMap) {
     for (const [relKey, target] of Object.entries(config.relationMap)) {
       if (typeof target === 'string') {
@@ -155,7 +278,7 @@ export function resolveScopeConfig(config: ScopeConfig = {}): ResolvedScopeConfi
     };
   }
 
-  const normalizedFks: Record<string, ResolvedForeignKeyRule> = {};
+  const normalizedFks: Record<string, ResolvedForeignKeyRule> = Object.create(null);
   if (config.foreignKeyMap) {
     for (const [fkField, rule] of Object.entries(config.foreignKeyMap)) {
       if (typeof rule === 'string') {
@@ -187,9 +310,13 @@ export function resolveScopeConfig(config: ScopeConfig = {}): ResolvedScopeConfi
     scopedModels,
     excludeModels,
     relationMap: normalizedRelations,
+    ...(schema ? { schema } : {}),
+    ...(config.tenantRelation !== undefined ? { tenantRelation: config.tenantRelation } : {}),
     foreignKeyMap: normalizedFks,
     strictForeignKeys: config.strictForeignKeys ?? false,
-    ...(config.allowedScalarIdFields ? { allowedScalarIdFields: new Set(config.allowedScalarIdFields) } : {}),
+    ...(config.allowedScalarIdFields
+      ? { allowedScalarIdFields: new Set(config.allowedScalarIdFields) }
+      : {}),
     mode: config.mode ?? 'enforce',
     modelModes: normalizedModelModes,
     enforceOperations: toNormalizedSet(config.enforceOperations),
@@ -208,8 +335,45 @@ export function isModelScoped(model: string | undefined, config: ResolvedScopeCo
   if (!model) return false;
   const normalized = model.toLowerCase();
   if (config.excludeModels?.has(normalized)) return false;
-  if (config.scopedModels) return config.scopedModels.has(normalized);
-  return true;
+  if (config.scopedModels && !config.scopedModels.has(normalized)) return false;
+  return !(config.actorPass && config.schema?.hasField(normalized, config.tenantField) === false);
+}
+
+/** Nested relations are enforced when either the root operation or the related model is. */
+function modeFor(config: ResolvedScopeConfig, model: string | undefined): ScopeMode {
+  return config.mode === 'enforce' ? 'enforce' : resolveEffectiveMode(model, config);
+}
+
+/**
+ * Resolves what `field` is on `model`: a relation, a known scalar (`null`) or unknown (`undefined`).
+ * The generated Prisma schema wins over `relationMap`, which is keyed by field name only.
+ */
+function relationOf(
+  config: ResolvedScopeConfig,
+  model: string | undefined,
+  field: string,
+  operation?: string
+): ResolvedRelationTarget | null | undefined {
+  const known = config.schema?.relation(model, field);
+  const mapped = config.relationMap[field];
+  const rel: ResolvedRelationTarget | null | undefined = known
+    ? { model: known.model, kind: known.kind ?? mapped?.kind ?? 'many' }
+    : known === null
+      ? null
+      : mapped;
+  if (rel && config.missingContext && isModelScoped(rel.model, config)) {
+    raise(
+      {
+        mode: modeFor(config, rel.model),
+        model: rel.model,
+        operation,
+        onViolation: config.onViolation,
+      },
+      'MISSING_CONTEXT',
+      `Missing context for "${config.tenantField}": ${model ?? 'query'}.${field} reaches scoped model "${rel.model}". Wrap execution in withTenant() or withScope().`
+    );
+  }
+  return rel;
 }
 
 export function resolveEffectiveMode(
@@ -233,10 +397,9 @@ export function assertBypassAllowed(
   operation?: string
 ): void {
   if (!config.allowBypass) {
-    throw new BypassAuditError(
-      'unsafeBypass() is disabled on this client (allowBypass: false).',
-      { operation }
-    );
+    throw new BypassAuditError('unsafeBypass() is disabled on this client (allowBypass: false).', {
+      operation,
+    });
   }
   if (config.allowedBypassActors && !config.allowedBypassActors.has(meta.actor.toLowerCase())) {
     throw new BypassAuditError(
@@ -403,18 +566,22 @@ export function collectForeignKeyRefs(
         if (isPlainObject(val) && 'set' in val) {
           scalar = val.set;
         }
-        if (
-          scalar !== null &&
-          scalar !== undefined &&
-          (typeof scalar === 'string' || typeof scalar === 'number' || typeof scalar === 'bigint')
-        ) {
+        if (scalar !== null && scalar !== undefined) {
           results.push({ field: k, value: scalar, rule });
         }
         continue;
       }
 
       if (typeof val === 'object') {
-        if (Array.isArray(val) || k === 'create' || k === 'update' || k === 'upsert' || k === 'data' || k === 'connectOrCreate' || k === 'updateMany') {
+        if (
+          Array.isArray(val) ||
+          k === 'create' ||
+          k === 'update' ||
+          k === 'upsert' ||
+          k === 'data' ||
+          k === 'connectOrCreate' ||
+          k === 'updateMany'
+        ) {
           walk(val, depth + 1);
         } else if (isPlainObject(val)) {
           if (val.create !== undefined) walk(val.create, depth + 1);
@@ -477,18 +644,22 @@ export function findUndeclaredScalarFkFields(
         if (isPlainObject(val) && 'set' in val) {
           scalar = val.set;
         }
-        if (
-          scalar !== null &&
-          scalar !== undefined &&
-          (typeof scalar === 'string' || typeof scalar === 'number' || typeof scalar === 'bigint')
-        ) {
+        if (scalar !== null && scalar !== undefined) {
           results.push({ field: k, value: scalar });
         }
         continue;
       }
 
       if (typeof val === 'object') {
-        if (Array.isArray(val) || k === 'create' || k === 'update' || k === 'upsert' || k === 'data' || k === 'connectOrCreate' || k === 'updateMany') {
+        if (
+          Array.isArray(val) ||
+          k === 'create' ||
+          k === 'update' ||
+          k === 'upsert' ||
+          k === 'data' ||
+          k === 'connectOrCreate' ||
+          k === 'updateMany'
+        ) {
           walk(val, depth + 1);
         } else if (isPlainObject(val)) {
           if (val.create !== undefined) walk(val.create, depth + 1);
@@ -634,8 +805,11 @@ export function inspectWhereForSpoofing(
   secondaryTenantField?: string,
   secondaryTenantId?: string
 ): SpoofCheckResult {
-  if (!isPlainObject(where) && !Array.isArray(where)) {
+  if (where === undefined || where === null) {
     return { spoofed: false };
+  }
+  if (!isPlainObject(where) && !Array.isArray(where)) {
+    return { spoofed: true, attemptedTenantId: where, reason: NOT_A_PLAIN_FILTER };
   }
 
   const seenNormal = new WeakSet<object>();
@@ -740,8 +914,12 @@ export function wrapWhereStrict(
     secondaryTenantId
   );
 
-  if (!isPlainObject(where)) {
+  if (where === undefined || where === null) {
     return predicate;
+  }
+  if (!isPlainObject(where)) {
+    // Dropping the filter here would turn deleteMany({ where }) into "delete everything I own".
+    throw new CrossTenantSpoofError(NOT_A_PLAIN_FILTER);
   }
 
   const cloned = shallowCloneSafe(where);
@@ -773,8 +951,12 @@ export function wrapWhereUniqueStrict(
     secondaryTenantId
   );
 
-  if (!isPlainObject(where)) {
+  if (where === undefined || where === null) {
     return predicate;
+  }
+  if (!isPlainObject(where)) {
+    // Dropping the filter here would turn deleteMany({ where }) into "delete everything I own".
+    throw new CrossTenantSpoofError(NOT_A_PLAIN_FILTER);
   }
 
   const cloned = shallowCloneSafe(where);
@@ -790,8 +972,8 @@ export function wrapWhereUniqueStrict(
 }
 
 /**
- * Recursively scopes Prisma relation filter clauses (`is`, `isNot`, `some`, `every`, `none`)
- * inside a `where` tree so related-table predicates cannot act as cross-tenant filter oracles.
+ * Recursively scopes Prisma relation filters (`is`, `isNot`, `some`, `every`, `none` and the to-one
+ * shorthand) inside a `where` tree so related-table predicates cannot act as cross-tenant oracles.
  * Never mutates the caller's `where` object.
  */
 export function guardRelationFiltersInWhere(
@@ -800,165 +982,94 @@ export function guardRelationFiltersInWhere(
   activeTenantId: string,
   secondaryTenantId?: string,
   depth = 0,
-  seen: WeakSet<object> = new WeakSet()
+  model?: string
 ): unknown {
-  if (!isPlainObject(where) || depth > config.maxDepth || seen.has(where)) {
-    return where;
+  if (Array.isArray(where)) {
+    return where.map((item) =>
+      guardRelationFiltersInWhere(item, config, activeTenantId, secondaryTenantId, depth, model)
+    );
   }
-  seen.add(where);
+  if (!isPlainObject(where)) return where;
+  if (depth > config.maxDepth) {
+    throw new CrossTenantSpoofError(
+      `Query filter nesting exceeded maxDepth (${config.maxDepth}); failing closed.`,
+      { model, expectedTenantId: activeTenantId }
+    );
+  }
 
-  const keys = Object.keys(where);
-  let mutated = false;
-  let out: Record<string, unknown> | undefined;
-
-  const ensureOut = (): Record<string, unknown> => {
-    if (!out) out = shallowCloneSafe(where);
-    mutated = true;
-    return out;
-  };
-
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
-    if (DANGEROUS_KEYS.has(k)) continue;
-    const val = where[k];
-
-    if (k === 'AND' || k === 'OR' || k === 'NOT') {
-      if (Array.isArray(val)) {
-        let arrChanged = false;
-        const nextArr = val.map((item) => {
-          const nextItem = guardRelationFiltersInWhere(
-            item,
-            config,
-            activeTenantId,
-            secondaryTenantId,
-            depth + 1,
-            seen
-          );
-          if (nextItem !== item) arrChanged = true;
-          return nextItem;
-        });
-        if (arrChanged) {
-          ensureOut()[k] = nextArr;
-        }
-      } else if (isPlainObject(val)) {
-        const nextVal = guardRelationFiltersInWhere(
-          val,
-          config,
-          activeTenantId,
-          secondaryTenantId,
-          depth + 1,
-          seen
-        );
-        if (nextVal !== val) {
-          ensureOut()[k] = nextVal;
-        }
-      }
-      continue;
-    }
-
-    if (!isPlainObject(val)) continue;
-
-    const target = config.relationMap[k];
-    if (target && !isModelScoped(target.model, config)) {
-      continue;
-    }
-
-    const valKeys = Object.keys(val);
-    if (valKeys.length === 0) continue;
-
-    const isMappedScoped = Boolean(target && isModelScoped(target.model, config));
-    const isUnmappedRelFilter =
-      !target && valKeys.every((vk) => RELATION_FILTER_VERBS.has(vk));
-
-    if (isMappedScoped && target?.kind === 'one' && valKeys.some((vk) => !RELATION_FILTER_VERBS.has(vk))) {
-      const inner = guardRelationFiltersInWhere(
+  const out = shallowCloneSafe(where);
+  for (const key of Object.keys(out)) {
+    const val = out[key];
+    if (key === 'AND' || key === 'OR' || key === 'NOT') {
+      out[key] = guardRelationFiltersInWhere(
         val,
         config,
         activeTenantId,
         secondaryTenantId,
         depth + 1,
-        seen
-      );
-      ensureOut()[k] = wrapWhereStrict(
-        inner,
-        config.tenantField,
-        activeTenantId,
-        config.secondaryTenantField,
-        secondaryTenantId
+        model
       );
       continue;
     }
+    if (!isPlainObject(val)) continue;
 
-    if (isMappedScoped || isUnmappedRelFilter) {
-      let relChanged = false;
-      const nextRel = shallowCloneSafe(val);
-      for (let j = 0; j < valKeys.length; j++) {
-        const op = valKeys[j]!;
-        if (!RELATION_FILTER_VERBS.has(op)) continue;
-        const sub = val[op];
-        // Leave `is: null` / `isNot: null` untouched
-        if (!isPlainObject(sub)) continue;
-        const inner = guardRelationFiltersInWhere(
-          sub,
-          config,
-          activeTenantId,
-          secondaryTenantId,
-          depth + 1,
-          seen
-        );
-        nextRel[op] = wrapWhereStrict(
-          inner,
-          config.tenantField,
-          activeTenantId,
-          config.secondaryTenantField,
-          secondaryTenantId
-        );
-        relChanged = true;
-      }
-      if (relChanged) {
-        ensureOut()[k] = nextRel;
+    const rel = relationOf(config, model, key);
+    const verbs = Object.keys(val);
+    const onlyVerbs = verbs.length > 0 && verbs.every((v) => RELATION_FILTER_VERBS.has(v));
+    if (rel === null || (rel === undefined && !onlyVerbs)) continue;
+
+    const scoped =
+      (rel ? isModelScoped(rel.model, config) : true) && modeFor(config, rel?.model) === 'enforce';
+    const inner = (sub: unknown): unknown =>
+      guardRelationFiltersInWhere(
+        sub,
+        config,
+        activeTenantId,
+        secondaryTenantId,
+        depth + 1,
+        rel?.model
+      );
+    const wrap = (sub: unknown): unknown =>
+      scoped
+        ? wrapWhereStrict(
+            inner(sub),
+            config.tenantField,
+            activeTenantId,
+            config.secondaryTenantField,
+            secondaryTenantId
+          )
+        : inner(sub);
+
+    if (!onlyVerbs) {
+      if (verbs.length > 0) out[key] = wrap(val);
+      continue;
+    }
+
+    const next: Record<string, unknown> = {};
+    for (const verb of verbs) {
+      const sub = val[verb];
+      // `is: null` and `isNot: null` only test the caller's own foreign key.
+      next[verb] = isPlainObject(sub) ? wrap(sub) : sub;
+    }
+    if (scoped && isPlainObject(val.every)) {
+      // "every row of mine matches f" is "none of my rows fails f"; AND-ing the tenant into `every`
+      // would instead reveal whether another tenant's rows are attached.
+      delete next.every;
+      if (Object.keys(val.every).length > 0) {
+        const failing = wrap({ NOT: val.every });
+        next.none = next.none === undefined ? failing : { OR: [next.none, failing] };
       }
     }
+    out[key] = next;
   }
-
-  return mutated && out ? out : where;
-}
-
-/**
- * Returns true if `args.include` or `args.select` references any relation mapped
- * with `kind: 'one'` pointing to a scoped model (requiring post-query ownership check).
- */
-export function hasScopedToOneSelection(
-  args: Record<string, unknown>,
-  config: ResolvedScopeConfig,
-  depth = 0
-): boolean {
-  if (depth > config.maxDepth) return false;
-  for (const field of ['include', 'select'] as const) {
-    const map = args[field];
-    if (!isPlainObject(map)) continue;
-    for (const [key, val] of Object.entries(map)) {
-      if (!val) continue;
-      const target = config.relationMap[key];
-      if (target && target.kind === 'one' && isModelScoped(target.model, config)) {
-        return true;
-      }
-      if (isPlainObject(val) && hasScopedToOneSelection(val, config, depth + 1)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return out;
 }
 
 /**
  * Strips injected nested fields (such as `['customer', 'tenantId']`) from query results
  * without mutating untouched objects.
  */
-export function stripInjectedPaths<T>(
-  result: T,
-  paths: readonly (readonly string[])[]
-): T {
+export function stripInjectedPaths<T>(result: T, paths: readonly (readonly string[])[]): T {
   if (paths.length === 0 || result === null || result === undefined) {
     return result;
   }
@@ -996,247 +1107,233 @@ export function stripInjectedPaths<T>(
 }
 
 /**
- * Recursively walks `args.include` and `args.select`, injecting strict tenant `where`
- * filters into every to-many relation mapped to a scoped model in `config.relationMap`.
- * For `kind: 'one'` relations: skips invalid `{ where }`, injects `tenantField` (and
- * `secondaryTenantField` if active) into explicit nested `select` blocks when omitted,
- * and records paths in `tracker` for fail-closed post-query verification and stripping.
+ * Recursively walks `args.include` and `args.select`, injecting strict tenant `where` filters into
+ * every to-many relation of a scoped model. To-one relations cannot be filtered by Prisma, so their
+ * tenant column is selected, recorded in `tracker` and verified after the query.
  */
 export function guardNestedRelations(
   args: Record<string, unknown>,
   config: ResolvedScopeConfig,
   activeTenantId: string,
   secondaryTenantId?: string,
+  options: NestedRelationOptions = {},
   depth = 0,
-  seen: WeakSet<object> = new WeakSet(),
-  contextMeta?: { readonly model?: string; readonly operation?: string },
-  tracker?: NestedToOneTracker,
   currentPath: readonly string[] = []
 ): Record<string, unknown> {
-  if (depth > config.maxDepth || seen.has(args)) {
-    return args;
-  }
-  seen.add(args);
-
-  const hasInclude = isPlainObject(args.include);
-  const hasSelect = isPlainObject(args.select);
-  if (!hasInclude && !hasSelect) {
-    return args;
-  }
-
+  const { model, operation, tracker } = options;
   const out = shallowCloneSafe(args);
+  if (out.orderBy !== undefined) guardOrderBy(out.orderBy, config, model, operation);
+  if (!isPlainObject(out.include) && !isPlainObject(out.select)) return out;
 
-  const processSelectionMap = (
-    selectionObj: Record<string, unknown>
+  if (depth > config.maxDepth) {
+    throw new CrossTenantSpoofError(
+      `Relation nesting exceeded maxDepth (${config.maxDepth}); failing closed.`,
+      { model, operation, expectedTenantId: activeTenantId }
+    );
+  }
+
+  const predicate = (): Record<string, unknown> =>
+    buildTenantPredicate(
+      config.tenantField,
+      activeTenantId,
+      config.secondaryTenantField,
+      secondaryTenantId
+    );
+
+  const unverifiable = (key: string): void =>
+    raise(
+      { mode: config.mode, model, operation, onViolation: config.onViolation },
+      'CROSS_TENANT_SPOOF',
+      `Cannot verify relation "${key}"${model ? ` on "${model}"` : ''}: pass the client via scopePrisma(prisma, config) or declare it in relationMap.`,
+      activeTenantId
+    );
+
+  const guardToMany = (
+    node: Record<string, unknown>,
+    target: string,
+    path: readonly string[]
   ): Record<string, unknown> => {
-    const nextMap: Record<string, unknown> = {};
-    const keys = Object.keys(selectionObj);
-
-    for (let i = 0; i < keys.length; i++) {
-      const relKey = keys[i]!;
-      if (DANGEROUS_KEYS.has(relKey)) continue;
-
-      const relVal = selectionObj[relKey];
-      const target = config.relationMap[relKey];
-      const scoped = target ? isModelScoped(target.model, config) : false;
-      const relPath = [...currentPath, relKey];
-
-      if (scoped && target) {
-        if (target.kind === 'one') {
-          if (relVal === true || isPlainObject(relVal)) {
-            tracker?.requiredPaths.push(relPath);
-          }
-
-          if (isPlainObject(relVal)) {
-            let nextRel = shallowCloneSafe(relVal);
-            if (relVal.where !== undefined) {
-              const spoof = inspectWhereForSpoofing(
-                relVal.where,
-                config.tenantField,
-                activeTenantId,
-                config.maxDepth - depth,
-                config.secondaryTenantField,
-                secondaryTenantId
-              );
-              if (spoof.spoofed) {
-                const event: ViolationEvent = {
-                  code: 'CROSS_TENANT_SPOOF',
-                  mode: config.mode,
-                  model: target.model,
-                  operation: contextMeta?.operation,
-                  expectedTenantId: activeTenantId,
-                  attemptedTenantId: spoof.attemptedTenantId,
-                  message: spoof.reason ?? 'Cross-tenant spoof in nested to-one relation filter.',
-                  stack: new Error().stack,
-                };
-                config.onViolation?.(event);
-                if (config.mode === 'enforce') {
-                  throw new CrossTenantSpoofError(event.message, {
-                    model: target.model,
-                    operation: contextMeta?.operation,
-                    expectedTenantId: activeTenantId,
-                    attemptedTenantId: spoof.attemptedTenantId,
-                  });
-                }
-              }
-            }
-
-            if (config.mode === 'enforce' && isPlainObject(nextRel.select)) {
-              const nextSelect = shallowCloneSafe(nextRel.select);
-              if (!nextSelect[config.tenantField]) {
-                nextSelect[config.tenantField] = true;
-                tracker?.injectedFieldPaths.push([...relPath, config.tenantField]);
-              }
-              if (
-                config.secondaryTenantField &&
-                secondaryTenantId &&
-                !nextSelect[config.secondaryTenantField]
-              ) {
-                nextSelect[config.secondaryTenantField] = true;
-                tracker?.injectedFieldPaths.push([...relPath, config.secondaryTenantField]);
-              }
-              nextRel.select = nextSelect;
-            }
-
-            if (depth + 1 <= config.maxDepth) {
-              nextRel = guardNestedRelations(
-                nextRel,
-                config,
-                activeTenantId,
-                secondaryTenantId,
-                depth + 1,
-                seen,
-                { model: target.model, operation: contextMeta?.operation },
-                tracker,
-                relPath
-              );
-            }
-            nextMap[relKey] = nextRel;
-            continue;
-          }
-          nextMap[relKey] = relVal;
-          continue;
-        }
-
-        // kind === 'many'
-        if (relVal === true) {
-          nextMap[relKey] =
-            config.mode === 'enforce'
-              ? {
-                  where: buildTenantPredicate(
-                    config.tenantField,
-                    activeTenantId,
-                    config.secondaryTenantField,
-                    secondaryTenantId
-                  ),
-                }
-              : relVal;
-          continue;
-        }
-
-        if (isPlainObject(relVal)) {
-          const spoof = inspectWhereForSpoofing(
-            relVal.where,
-            config.tenantField,
-            activeTenantId,
-            config.maxDepth - depth,
-            config.secondaryTenantField,
-            secondaryTenantId
-          );
-          if (spoof.spoofed) {
-            const event: ViolationEvent = {
-              code: 'CROSS_TENANT_SPOOF',
-              mode: config.mode,
-              model: target.model,
-              operation: contextMeta?.operation,
-              expectedTenantId: activeTenantId,
-              attemptedTenantId: spoof.attemptedTenantId,
-              message: spoof.reason ?? 'Cross-tenant spoof in nested relation filter.',
-              stack: new Error().stack,
-            };
-            config.onViolation?.(event);
-            if (config.mode === 'enforce') {
-              throw new CrossTenantSpoofError(event.message, {
-                model: target.model,
-                operation: contextMeta?.operation,
-                expectedTenantId: activeTenantId,
-                attemptedTenantId: spoof.attemptedTenantId,
-              });
-            }
-          }
-
-          let nextRel = shallowCloneSafe(relVal);
-          if (config.mode === 'enforce') {
-            const scopedRelWhere =
-              relVal.where !== undefined
-                ? guardRelationFiltersInWhere(
-                    relVal.where,
-                    config,
-                    activeTenantId,
-                    secondaryTenantId,
-                    depth + 1,
-                    seen
-                  )
-                : relVal.where;
-            nextRel.where = wrapWhereStrict(
-              scopedRelWhere,
-              config.tenantField,
-              activeTenantId,
-              config.secondaryTenantField,
-              secondaryTenantId
-            );
-          }
-          if (depth + 1 <= config.maxDepth) {
-            nextRel = guardNestedRelations(
-              nextRel,
-              config,
-              activeTenantId,
-              secondaryTenantId,
-              depth + 1,
-              seen,
-              { model: target.model, operation: contextMeta?.operation },
-              tracker,
-              relPath
-            );
-          }
-          nextMap[relKey] = nextRel;
-          continue;
-        }
-      } else if (
-        isPlainObject(relVal) &&
-        (isPlainObject(relVal.include) || isPlainObject(relVal.select))
-      ) {
-        nextMap[relKey] = guardNestedRelations(
-          relVal,
-          config,
+    const scoped = isModelScoped(target, config);
+    const mode = modeFor(config, target);
+    if (scoped) {
+      const spoof = inspectWhereForSpoofing(
+        node.where,
+        config.tenantField,
+        activeTenantId,
+        config.maxDepth,
+        config.secondaryTenantField,
+        secondaryTenantId
+      );
+      if (spoof.spoofed) {
+        raise(
+          { mode, model: target, operation, onViolation: config.onViolation },
+          'CROSS_TENANT_SPOOF',
+          spoof.reason ?? 'Cross-tenant spoof in nested relation filter.',
           activeTenantId,
-          secondaryTenantId,
-          depth + 1,
-          seen,
-          { model: target?.model, operation: contextMeta?.operation },
-          tracker,
-          relPath
+          spoof.attemptedTenantId
         );
+      }
+    }
+    const next = guardNestedRelations(
+      node,
+      config,
+      activeTenantId,
+      secondaryTenantId,
+      { model: target, operation, tracker },
+      depth + 1,
+      path
+    );
+    if (next.where !== undefined) {
+      next.where = guardRelationFiltersInWhere(
+        next.where,
+        config,
+        activeTenantId,
+        secondaryTenantId,
+        depth + 1,
+        target
+      );
+    }
+    if (scoped && mode === 'enforce') {
+      next.where = wrapWhereStrict(
+        next.where,
+        config.tenantField,
+        activeTenantId,
+        config.secondaryTenantField,
+        secondaryTenantId
+      );
+    }
+    return next;
+  };
+
+  const guardToOne = (
+    node: Record<string, unknown>,
+    target: string,
+    path: readonly string[]
+  ): Record<string, unknown> => {
+    const verify = isModelScoped(target, config) && modeFor(config, target) === 'enforce';
+    if (verify) {
+      tracker?.requiredPaths.push([...path]);
+      for (const field of Object.keys(predicate())) {
+        if (isPlainObject(node.select) && !node.select[field]) {
+          node.select = { ...node.select, [field]: true };
+          tracker?.injectedFieldPaths.push([...path, field]);
+        }
+        if (isPlainObject(node.omit) && node.omit[field]) {
+          node.omit = { ...node.omit, [field]: false };
+          tracker?.injectedFieldPaths.push([...path, field]);
+        }
+      }
+    }
+    return guardNestedRelations(
+      node,
+      config,
+      activeTenantId,
+      secondaryTenantId,
+      { model: target, operation, tracker },
+      depth + 1,
+      path
+    );
+  };
+
+  const guardCount = (val: unknown): unknown => {
+    let select: Record<string, unknown>;
+    if (isPlainObject(val) && isPlainObject(val.select)) {
+      select = val.select;
+    } else {
+      // `_count: true` counts every to-many relation; spell them out so each can be filtered.
+      const relations = config.schema?.relations(model);
+      if (!relations || [...relations.values()].some((r) => r.kind === undefined)) {
+        unverifiable('_count');
+        return val;
+      }
+      select = {};
+      for (const [name, r] of relations) if (r.kind === 'many') select[name] = true;
+      if (Object.keys(select).length === 0) return val;
+    }
+    const next: Record<string, unknown> = {};
+    for (const [key, sub] of Object.entries(select)) {
+      const rel = sub ? relationOf(config, model, key, operation) : null;
+      if (rel === undefined) unverifiable(`_count.${key}`);
+      if (!rel) {
+        next[key] = sub;
         continue;
       }
-
-      nextMap[relKey] = relVal;
+      const node = guardToMany(
+        isPlainObject(sub) ? shallowCloneSafe(sub) : {},
+        rel.model,
+        currentPath
+      );
+      next[key] = node.where === undefined ? true : node;
     }
+    return { select: next };
+  };
 
+  const processSelectionMap = (
+    selection: Record<string, unknown>,
+    isInclude: boolean
+  ): Record<string, unknown> => {
+    const nextMap: Record<string, unknown> = {};
+    for (const key of Object.keys(selection)) {
+      if (DANGEROUS_KEYS.has(key)) continue;
+      const val = selection[key];
+      if (!val) {
+        nextMap[key] = val;
+        continue;
+      }
+      if (key === '_count') {
+        nextMap[key] = guardCount(val);
+        continue;
+      }
+      const rel = relationOf(config, model, key, operation);
+      if (!rel) {
+        // Only relations can appear in `include` or carry nested arguments.
+        if (rel === undefined && (isInclude || isPlainObject(val))) unverifiable(key);
+        nextMap[key] = val;
+        continue;
+      }
+      const node = isPlainObject(val) ? shallowCloneSafe(val) : {};
+      const path = [...currentPath, key];
+      const next =
+        rel.kind === 'one' ? guardToOne(node, rel.model, path) : guardToMany(node, rel.model, path);
+      nextMap[key] = Object.keys(next).length === 0 ? val : next;
+    }
     return nextMap;
   };
 
-  if (hasInclude) {
-    out.include = processSelectionMap(args.include as Record<string, unknown>);
-  }
-  if (hasSelect) {
-    out.select = processSelectionMap(args.select as Record<string, unknown>);
-  }
-
+  if (isPlainObject(out.include)) out.include = processSelectionMap(out.include, true);
+  if (isPlainObject(out.select)) out.select = processSelectionMap(out.select, false);
   return out;
 }
 
-function extractAssignedTenantValue(raw: unknown): { readonly present: boolean; readonly value: unknown } {
+/** Ordering shared rows by a scoped relation would rank them by every tenant's data. */
+function guardOrderBy(
+  orderBy: unknown,
+  config: ResolvedScopeConfig,
+  model: string | undefined,
+  operation: string | undefined
+): void {
+  if (!model || isModelScoped(model, config)) return;
+  for (const entry of Array.isArray(orderBy) ? orderBy : [orderBy]) {
+    if (!isPlainObject(entry)) continue;
+    for (const [key, val] of Object.entries(entry)) {
+      const rel = relationOf(config, model, key, operation);
+      if (!rel || !isPlainObject(val)) continue;
+      if (isModelScoped(rel.model, config)) {
+        raise(
+          { mode: modeFor(config, rel.model), model, operation, onViolation: config.onViolation },
+          'CROSS_TENANT_SPOOF',
+          `Ordering unscoped "${model}" by scoped relation "${key}" would reveal other tenants' data.`
+        );
+      }
+      guardOrderBy(val, config, rel.model, operation);
+    }
+  }
+}
+
+function extractAssignedTenantValue(raw: unknown): {
+  readonly present: boolean;
+  readonly value: unknown;
+} {
   if (raw === undefined) {
     return { present: false, value: undefined };
   }
@@ -1254,307 +1351,327 @@ function checkFieldReassignment(
 ): boolean {
   const extracted = extractAssignedTenantValue(row[field]);
   if (!extracted.present) return false;
-  if (extracted.value !== expected) {
-    const mode = options?.mode ?? 'enforce';
-    const message = `Write tenant spoof detected: payload sets ${field}="${String(extracted.value)}", active is "${expected}".`;
-    const event: ViolationEvent = {
-      code: 'CROSS_TENANT_SPOOF',
-      mode,
+  if (extracted.value === expected) return false;
+  raise(
+    {
+      mode: options?.mode ?? 'enforce',
       model: options?.model,
       operation: options?.operation,
-      expectedTenantId: expected,
-      attemptedTenantId: extracted.value,
-      message,
-      stack: new Error().stack,
-    };
-    options?.onViolation?.(event);
-    if (mode === 'enforce') {
-      throw new CrossTenantSpoofError(message, {
-        model: options?.model,
-        operation: options?.operation,
-        expectedTenantId: expected,
-        attemptedTenantId: extracted.value,
-      });
-    }
-    return true;
-  }
-  return false;
+      onViolation: options?.onViolation,
+    },
+    'CROSS_TENANT_SPOOF',
+    `Write tenant spoof detected: payload sets ${field}="${String(extracted.value)}", active is "${expected}".`,
+    expected,
+    extracted.value
+  );
+  return true;
 }
 
+/** Guards the verbs (`create`, `connect`, `updateMany`, ...) of one nested relation write. */
 function guardNestedWriteOperation(
   relWrite: Record<string, unknown>,
   tenantField: string,
   activeTenantId: string,
   options: GuardWriteOptions,
-  depth: number
+  depth: number,
+  rel?: ResolvedRelationTarget
 ): Record<string, unknown> {
   const maxDepth = options.maxDepth ?? 12;
-  if (depth > maxDepth) {
-    const mode = options.mode ?? 'enforce';
-    const message = `Nested write exceeded maxDepth (${maxDepth}); failing closed.`;
-    options.onViolation?.({
-      code: 'CROSS_TENANT_SPOOF',
-      mode,
-      model: options.model,
-      operation: options.operation,
-      expectedTenantId: activeTenantId,
+  const { config, model, secondaryTenantField, secondaryTenantId } = options;
+  const mode =
+    config && model
+      ? modeFor({ ...config, mode: options.mode ?? config.mode }, model)
+      : (options.mode ?? 'enforce');
+  const scoped = rel && config ? isModelScoped(rel.model, config) : true;
+  const enforced = scoped && mode === 'enforce';
+  const fail = (message: string, attempted?: unknown): void =>
+    raise(
+      { mode, model, operation: options.operation, onViolation: options.onViolation },
+      'CROSS_TENANT_SPOOF',
       message,
-      stack: new Error().stack,
-    });
-    if (mode === 'enforce') {
-      throw new CrossTenantSpoofError(message, {
-        model: options.model,
-        operation: options.operation,
-        expectedTenantId: activeTenantId,
-      });
-    }
+      activeTenantId,
+      attempted
+    );
+
+  if (depth > maxDepth) {
+    fail(`Nested write exceeded maxDepth (${maxDepth}); failing closed.`);
     return relWrite;
   }
 
-  const mode = options.mode ?? 'enforce';
-  const out = shallowCloneSafe(relWrite);
+  const childOptions: GuardWriteOptions = { ...options, mode };
+  const each = (value: unknown, fn: (item: unknown) => unknown): unknown =>
+    Array.isArray(value) ? value.map(fn) : fn(value);
 
-  const inspectNestedWhere = (where: unknown): void => {
-    const spoof = inspectWhereForSpoofing(
-      where,
-      tenantField,
-      activeTenantId,
-      maxDepth - depth,
-      options.secondaryTenantField,
-      options.secondaryTenantId
-    );
-    if (spoof.spoofed) {
-      const event: ViolationEvent = {
-        code: 'CROSS_TENANT_SPOOF',
-        mode,
-        model: options.model,
-        operation: options.operation,
-        expectedTenantId: activeTenantId,
-        attemptedTenantId: spoof.attemptedTenantId,
-        message: spoof.reason ?? 'Cross-tenant spoof in nested write where clause.',
-        stack: new Error().stack,
-      };
-      options.onViolation?.(event);
-      if (mode === 'enforce') {
-        throw new CrossTenantSpoofError(event.message, {
-          model: options.model,
-          operation: options.operation,
-          expectedTenantId: activeTenantId,
-          attemptedTenantId: spoof.attemptedTenantId,
-        });
-      }
-    }
-  };
+  const createData = (data: unknown): unknown =>
+    scoped
+      ? guardWriteData(data, tenantField, activeTenantId, childOptions, depth + 1)
+      : guardNestedRelationWritesOnly(data, tenantField, activeTenantId, childOptions, depth + 1);
+  const updateData = (data: unknown): unknown =>
+    scoped
+      ? guardMutationData(data, tenantField, activeTenantId, childOptions, depth + 1)
+      : guardNestedRelationWritesOnly(data, tenantField, activeTenantId, childOptions, depth + 1);
 
-  const guardUniqueWhereItem = (item: unknown): unknown => {
-    if (!isPlainObject(item)) return item;
-    inspectNestedWhere(item);
-    if (mode === 'enforce') {
-      return wrapWhereUniqueStrict(
-        item,
+  const guardWhere = (where: unknown, unique: boolean): unknown => {
+    if (scoped) {
+      const spoof = inspectWhereForSpoofing(
+        where,
         tenantField,
         activeTenantId,
-        options.secondaryTenantField,
-        options.secondaryTenantId
+        maxDepth,
+        secondaryTenantField,
+        secondaryTenantId
       );
-    }
-    return item;
-  };
-
-  if (out.create !== undefined) {
-    out.create = guardWriteData(out.create, tenantField, activeTenantId, options, depth + 1);
-  }
-
-  if (isPlainObject(out.createMany) && out.createMany.data !== undefined) {
-    out.createMany = {
-      ...shallowCloneSafe(out.createMany),
-      data: guardWriteData(out.createMany.data, tenantField, activeTenantId, options, depth + 1),
-    };
-  }
-
-  if (out.connect !== undefined) {
-    out.connect = Array.isArray(out.connect)
-      ? out.connect.map(guardUniqueWhereItem)
-      : guardUniqueWhereItem(out.connect);
-  }
-
-  if (out.connectOrCreate !== undefined) {
-    const handleConnectOrCreate = (item: unknown): unknown => {
-      if (!isPlainObject(item)) return item;
-      const nextItem = shallowCloneSafe(item);
-      if (nextItem.where !== undefined) {
-        nextItem.where = guardUniqueWhereItem(nextItem.where);
-      }
-      if (nextItem.create !== undefined) {
-        nextItem.create = guardWriteData(
-          nextItem.create,
-          tenantField,
-          activeTenantId,
-          options,
-          depth + 1
+      if (spoof.spoofed) {
+        fail(
+          spoof.reason ?? 'Cross-tenant spoof in nested write where clause.',
+          spoof.attemptedTenantId
         );
       }
-      return nextItem;
-    };
-    out.connectOrCreate = Array.isArray(out.connectOrCreate)
-      ? out.connectOrCreate.map(handleConnectOrCreate)
-      : handleConnectOrCreate(out.connectOrCreate);
+    }
+    const inner = config
+      ? guardRelationFiltersInWhere(where, config, activeTenantId, secondaryTenantId, 0, model)
+      : where;
+    if (!enforced) return inner;
+    const wrap = unique ? wrapWhereUniqueStrict : wrapWhereStrict;
+    return wrap(inner, tenantField, activeTenantId, secondaryTenantField, secondaryTenantId);
+  };
+  const uniqueWhere = (item: unknown): unknown =>
+    isPlainObject(item) ? guardWhere(item, true) : item;
+
+  const out = shallowCloneSafe(relWrite);
+  const toOne = rel?.kind === 'one';
+  if (enforced && !toOne && options.lookups && depth > 1 && out.set !== undefined) {
+    fail(
+      `Nested \`set\` on "${model}" could detach another tenant's rows; use it on the parent model directly, or connect and disconnect.`
+    );
   }
 
-  if (out.set !== undefined) {
-    out.set = Array.isArray(out.set)
-      ? out.set.map(guardUniqueWhereItem)
-      : guardUniqueWhereItem(out.set);
+  if (out.create !== undefined) out.create = createData(out.create);
+  if (isPlainObject(out.createMany)) {
+    out.createMany = { ...shallowCloneSafe(out.createMany), data: createData(out.createMany.data) };
+  }
+  if (out.connect !== undefined) out.connect = each(out.connect, uniqueWhere);
+  if (out.set !== undefined) out.set = each(out.set, uniqueWhere);
+  if (out.connectOrCreate !== undefined) {
+    out.connectOrCreate = each(out.connectOrCreate, (item) =>
+      isPlainObject(item)
+        ? { ...item, where: uniqueWhere(item.where), create: createData(item.create) }
+        : item
+    );
   }
 
-  if (out.disconnect !== undefined && typeof out.disconnect !== 'boolean') {
-    out.disconnect = Array.isArray(out.disconnect)
-      ? out.disconnect.map(guardUniqueWhereItem)
-      : guardUniqueWhereItem(out.disconnect);
+  for (const verb of ['delete', 'disconnect'] as const) {
+    const value = out[verb];
+    if (value === undefined || value === false) continue;
+    if (toOne) {
+      if (enforced) out[verb] = guardWhere(value === true ? undefined : value, false);
+    } else {
+      out[verb] = each(value, uniqueWhere);
+    }
   }
 
   if (out.update !== undefined) {
-    const handleSingleUpdate = (u: unknown): unknown => {
-      if (!isPlainObject(u)) return u;
-      const nextU = shallowCloneSafe(u);
-      if (nextU.where !== undefined || nextU.data !== undefined) {
-        if (nextU.where !== undefined) {
-          nextU.where = guardUniqueWhereItem(nextU.where);
-        }
-        if (nextU.data !== undefined) {
-          nextU.data = guardMutationData(nextU.data, tenantField, activeTenantId, options, depth + 1);
-        }
-        return nextU;
+    out.update = each(out.update, (item) => {
+      if (!isPlainObject(item)) return item;
+      const keys = Object.keys(item);
+      const wrapped = keys.length > 0 && keys.every((k) => k === 'where' || k === 'data');
+      if (!toOne) {
+        return wrapped
+          ? { ...item, where: uniqueWhere(item.where), data: updateData(item.data) }
+          : updateData(item);
       }
-      return guardMutationData(nextU, tenantField, activeTenantId, options, depth + 1);
-    };
-    out.update = Array.isArray(out.update) ? out.update.map(handleSingleUpdate) : handleSingleUpdate(out.update);
+      const data = updateData(wrapped ? item.data : item);
+      const where = wrapped ? item.where : undefined;
+      return enforced || where !== undefined ? { where: guardWhere(where, false), data } : data;
+    });
   }
-
   if (out.updateMany !== undefined) {
-    const handleManyUpdate = (u: unknown): unknown => {
-      if (!isPlainObject(u)) return u;
-      const nextU = shallowCloneSafe(u);
-      inspectNestedWhere(nextU.where);
-      if (mode === 'enforce') {
-        nextU.where = wrapWhereStrict(
-          nextU.where,
-          tenantField,
-          activeTenantId,
-          options.secondaryTenantField,
-          options.secondaryTenantId
-        );
-      }
-      if (nextU.data !== undefined) {
-        nextU.data = guardMutationData(nextU.data, tenantField, activeTenantId, options, depth + 1);
-      }
-      return nextU;
-    };
-    out.updateMany = Array.isArray(out.updateMany)
-      ? out.updateMany.map(handleManyUpdate)
-      : handleManyUpdate(out.updateMany);
+    out.updateMany = each(out.updateMany, (item) =>
+      isPlainObject(item)
+        ? {
+            ...item,
+            ...(enforced || item.where !== undefined
+              ? { where: guardWhere(item.where, false) }
+              : {}),
+            data: updateData(item.data),
+          }
+        : item
+    );
   }
-
-  if (out.upsert !== undefined) {
-    const handleUpsert = (u: unknown): unknown => {
-      if (!isPlainObject(u)) return u;
-      const nextU = shallowCloneSafe(u);
-      if (nextU.where !== undefined) {
-        nextU.where = guardUniqueWhereItem(nextU.where);
-      }
-      if (nextU.create !== undefined) {
-        nextU.create = guardWriteData(nextU.create, tenantField, activeTenantId, options, depth + 1);
-      }
-      if (nextU.update !== undefined) {
-        nextU.update = guardMutationData(nextU.update, tenantField, activeTenantId, options, depth + 1);
-      }
-      return nextU;
-    };
-    out.upsert = Array.isArray(out.upsert) ? out.upsert.map(handleUpsert) : handleUpsert(out.upsert);
-  }
-
-  if (out.delete !== undefined && typeof out.delete !== 'boolean') {
-    out.delete = Array.isArray(out.delete)
-      ? out.delete.map(guardUniqueWhereItem)
-      : guardUniqueWhereItem(out.delete);
-  }
-
   if (out.deleteMany !== undefined) {
-    const handleDeleteMany = (d: unknown): unknown => {
-      if (!isPlainObject(d)) return d;
-      inspectNestedWhere(d);
-      if (mode === 'enforce') {
-        return wrapWhereStrict(
-          d,
-          tenantField,
-          activeTenantId,
-          options.secondaryTenantField,
-          options.secondaryTenantId
-        );
-      }
-      return d;
-    };
-    out.deleteMany = Array.isArray(out.deleteMany)
-      ? out.deleteMany.map(handleDeleteMany)
-      : handleDeleteMany(out.deleteMany);
+    out.deleteMany = each(out.deleteMany, (item) =>
+      isPlainObject(item) ? guardWhere(item, false) : item
+    );
   }
-
+  if (out.upsert !== undefined) {
+    const lookedUp =
+      options.lookups && depth === 1 && isPlainObject(out.upsert) && out.upsert.where === undefined;
+    if (toOne && scoped && !lookedUp) {
+      // Prisma cannot filter a to-one upsert by tenant (its engine fails on `where` here).
+      fail(
+        `Nested to-one upsert on scoped model "${model}" cannot be tenant-filtered here; run it on the parent model directly, without \`where\`.`
+      );
+    }
+    out.upsert = each(out.upsert, (item) =>
+      isPlainObject(item)
+        ? {
+            ...item,
+            ...(item.where !== undefined ? { where: uniqueWhere(item.where) } : {}),
+            create: createData(item.create),
+            update: updateData(item.update),
+          }
+        : item
+    );
+  }
   return out;
 }
 
 function hasNestedWriteVerb(obj: Record<string, unknown>): boolean {
-  const keys = Object.keys(obj);
-  for (let i = 0; i < keys.length; i++) {
-    if (NESTED_WRITE_VERBS.has(keys[i]!)) {
-      return true;
-    }
-  }
-  return false;
+  return Object.keys(obj).some((k) => NESTED_WRITE_VERBS.has(k));
 }
 
+/** The relation field whose foreign key is `field` on `model` (e.g. `tenant` for `tenantId`). */
+function backingRelation(
+  config: ResolvedScopeConfig,
+  model: string | undefined,
+  field: string
+):
+  | { readonly name: string; readonly rel: SchemaRelation; readonly targetField: string }
+  | undefined {
+  const relations = config.schema?.relations(model);
+  if (!relations) return undefined;
+  for (const [name, rel] of relations) {
+    const idx = rel.fromFields?.indexOf(field) ?? -1;
+    if (idx >= 0 && rel.fromFields!.length === 1) {
+      return { name, rel, targetField: rel.toFields?.[idx] ?? 'id' };
+    }
+  }
+  const name = config.tenantRelation || field.replace(/_?id$/i, '');
+  const rel = config.tenantRelation === false ? undefined : relations.get(name);
+  return rel && rel.fromFields === undefined ? { name, rel, targetField: 'id' } : undefined;
+}
+
+/**
+ * Guards every relation write in a (already cloned) row, including writes that would move the row to
+ * another tenant through the relation behind `tenantField` instead of the scalar column.
+ */
 function processNestedRelationWrites(
-  cloned: Record<string, unknown>,
+  row: Record<string, unknown>,
   tenantField: string,
   activeTenantId: string,
   options: GuardWriteOptions | undefined,
   depth: number
 ): Record<string, unknown> {
-  const relationMap = options?.relationMap ?? options?.config?.relationMap;
-  const keys = Object.keys(cloned);
+  if (options?.flat) return row;
+  const config = options?.config;
+  const model = options?.model;
+  const rowScoped = config !== undefined && model !== undefined && isModelScoped(model, config);
+  const owners = rowScoped
+    ? (
+        [
+          [tenantField, activeTenantId],
+          [options?.secondaryTenantField, options?.secondaryTenantId],
+        ] as const
+      ).flatMap(([field, id]) => {
+        const backing = field && id ? backingRelation(config, model, field) : undefined;
+        return backing ? [{ ...backing, field: field!, id: id! }] : [];
+      })
+    : [];
+  const fail = (message: string): void =>
+    raise(
+      {
+        mode: options?.mode ?? 'enforce',
+        model,
+        operation: options?.operation,
+        onViolation: options?.onViolation,
+      },
+      'CROSS_TENANT_SPOOF',
+      message,
+      activeTenantId
+    );
 
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
-    if (k === tenantField || k === options?.secondaryTenantField) continue;
-    const val = cloned[k];
+  let writesOwnFk = false;
+  for (const key of Object.keys(row)) {
+    if (key === tenantField || key === options?.secondaryTenantField) continue;
+    const val = row[key];
     if (!isPlainObject(val)) continue;
 
-    const target = relationMap?.[k];
-    if (target) {
-      if (options?.config && !isModelScoped(target.model, options.config)) {
-        continue;
+    const rel = config
+      ? relationOf(config, model, key, options?.operation)
+      : options?.relationMap?.[key];
+    // Unknown keys are guarded as relations when they carry nested write verbs.
+    if (rel === null || (rel === undefined && !hasNestedWriteVerb(val))) continue;
+
+    const known = config?.schema?.relation(model, key) ?? undefined;
+    if (known?.fromFields?.length) writesOwnFk = true;
+
+    const owner = owners.find((o) => o.name === key);
+    if (owner) {
+      const target = isPlainObject(val.connect) ? val.connect : undefined;
+      const allowed =
+        target !== undefined &&
+        Object.keys(val).length === 1 &&
+        Object.keys(target).length === 1 &&
+        target[owner.targetField] === owner.id;
+      if (!allowed) {
+        fail(
+          `Relation "${key}" decides the tenant of "${model}"; it may only connect the active tenant.`
+        );
       }
-      cloned[k] = guardNestedWriteOperation(
-        val,
-        tenantField,
-        activeTenantId,
-        { ...options, model: target.model },
-        depth + 1
-      );
       continue;
     }
+    if (
+      rel &&
+      known &&
+      known.fromFields === undefined &&
+      rowScoped &&
+      !isModelScoped(rel.model, config)
+    ) {
+      if (config.tenantRelation === undefined && owners.length === 0) {
+        fail(
+          `Cannot tell whether relation "${key}" decides the tenant of "${model}": this Prisma client hides foreign keys. Set tenantRelation in the scopemw config (false if there is none).`
+        );
+      }
+    }
+    if (rel && known && config && !rowScoped && isModelScoped(rel.model, config)) {
+      const back = backingRelation(config, rel.model, tenantField);
+      if (
+        back &&
+        back.rel.relationName === known.relationName &&
+        back.rel.model === model?.toLowerCase()
+      ) {
+        if (
+          ['create', 'createMany', 'connect', 'connectOrCreate', 'set', 'upsert'].some(
+            (v) => v in val
+          )
+        ) {
+          fail(
+            `Relation "${key}" would assign "${rel.model}" rows to a tenant; write them directly instead.`
+          );
+        }
+      }
+    }
 
-    // Fail-safe default: guard unmapped nested relation writes if object contains nested write verbs
-    if (hasNestedWriteVerb(val)) {
-      cloned[k] = guardNestedWriteOperation(
-        val,
-        tenantField,
-        activeTenantId,
-        options ?? {},
-        depth + 1
-      );
+    row[key] = guardNestedWriteOperation(
+      val,
+      tenantField,
+      activeTenantId,
+      { ...options, model: rel?.model ?? (config?.schema ? undefined : model) },
+      depth + 1,
+      rel
+    );
+  }
+
+  // Prisma rejects scalar foreign keys next to relation writes, so stamp through the relation.
+  if (writesOwnFk || owners.some((o) => o.name in row)) {
+    for (const o of owners) {
+      if ((o.rel.fromFields !== undefined || config?.tenantRelation) && row[o.field] === o.id) {
+        delete row[o.field];
+        row[o.name] = { connect: { [o.targetField]: o.id } };
+      }
     }
   }
-  return cloned;
+  return row;
 }
 
 /**
@@ -1572,37 +1689,26 @@ export function guardWriteData(
   const secondaryField = options?.secondaryTenantField;
   const secondaryId = options?.secondaryTenantId;
 
-  const processRow = (row: unknown): unknown => {
-    if (!isPlainObject(row)) return row;
-
-    const spoofedPrimary = checkFieldReassignment(row, tenantField, activeTenantId, options);
-    const spoofedSecondary =
-      secondaryField && secondaryId
-        ? checkFieldReassignment(row, secondaryField, secondaryId, options)
-        : false;
-
-    const cloned = shallowCloneSafe(row);
-    if (!spoofedPrimary) {
-      cloned[tenantField] = activeTenantId;
+  const processRow = (input: unknown): unknown => {
+    const row = toPlainRow(input);
+    if (!row) return input;
+    if (!checkFieldReassignment(row, tenantField, activeTenantId, options)) {
+      row[tenantField] = activeTenantId;
     }
-    if (!spoofedSecondary && secondaryField && secondaryId) {
-      cloned[secondaryField] = secondaryId;
+    if (
+      secondaryField &&
+      secondaryId &&
+      !checkFieldReassignment(row, secondaryField, secondaryId, options)
+    ) {
+      row[secondaryField] = secondaryId;
     }
-
-    return processNestedRelationWrites(cloned, tenantField, activeTenantId, options, depth);
+    return processNestedRelationWrites(row, tenantField, activeTenantId, options, depth);
   };
 
-  if (Array.isArray(data)) {
-    return data.map(processRow);
-  }
-  return processRow(data);
+  return Array.isArray(data) ? data.map(processRow) : processRow(data);
 }
 
-/**
- * Validates `data` payloads for `update` / `updateMany` / `upsert.update`.
- * Blocks reassignment of `tenantField` or `secondaryTenantField` (including `{ set }` wrappers)
- * and guards nested relation writes without forcibly stamping unrelated update fields.
- */
+/** Guards nested relation writes under a model that is not itself tenant-scoped. */
 export function guardNestedRelationWritesOnly(
   data: unknown,
   tenantField: string,
@@ -1615,14 +1721,16 @@ export function guardNestedRelationWritesOnly(
       guardNestedRelationWritesOnly(item, tenantField, activeTenantId, options, depth)
     );
   }
-  if (!isPlainObject(data)) {
-    return data;
-  }
-  const cloned = shallowCloneSafe(data);
-  processNestedRelationWrites(cloned, tenantField, activeTenantId, options, depth);
-  return cloned;
+  const row = toPlainRow(data);
+  if (!row) return data;
+  return processNestedRelationWrites(row, tenantField, activeTenantId, options, depth);
 }
 
+/**
+ * Validates `data` payloads for `update` / `updateMany` / `upsert.update`.
+ * Blocks reassignment of `tenantField` or `secondaryTenantField` (including `{ set }` wrappers)
+ * and guards nested relation writes without stamping unrelated update fields.
+ */
 export function guardMutationData(
   data: unknown,
   tenantField: string,
@@ -1630,15 +1738,123 @@ export function guardMutationData(
   options?: GuardWriteOptions,
   depth = 0
 ): unknown {
-  if (!isPlainObject(data)) return data;
-
-  checkFieldReassignment(data, tenantField, activeTenantId, options);
+  const row = toPlainRow(data);
+  if (!row) return data;
+  checkFieldReassignment(row, tenantField, activeTenantId, options);
   if (options?.secondaryTenantField && options.secondaryTenantId) {
-    checkFieldReassignment(data, options.secondaryTenantField, options.secondaryTenantId, options);
+    checkFieldReassignment(row, options.secondaryTenantField, options.secondaryTenantId, options);
   }
+  return processNestedRelationWrites(row, tenantField, activeTenantId, options, depth);
+}
 
-  const cloned = shallowCloneSafe(data);
-  return processNestedRelationWrites(cloned, tenantField, activeTenantId, options, depth);
+/** Every `cursor` in the query with the model it addresses; `node` is the object that holds it. */
+export interface SchemaForeignKey {
+  readonly model: string;
+  readonly field: string;
+  /** Target column to value, or undefined when the written value cannot be checked. */
+  readonly target?: Readonly<Record<string, unknown>>;
+}
+
+/** Raw foreign-key columns in a write payload that point at scoped models, found through the schema. */
+export function collectSchemaForeignKeys(
+  data: unknown,
+  rootModel: string | undefined,
+  config: ResolvedScopeConfig
+): SchemaForeignKey[] {
+  const found: SchemaForeignKey[] = [];
+  const walk = (node: unknown, model: string | undefined): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, model);
+      return;
+    }
+    const relations = config.schema?.relations(model);
+    if (!relations || !isPlainObject(node)) return;
+    for (const [name, rel] of relations) {
+      const from = rel.fromFields ?? [];
+      // A key that includes the tenant column is already enforced by the database.
+      const tenantBound =
+        from.includes(config.tenantField) || from.some((f) => f in config.foreignKeyMap);
+      if (from.length > 0 && !tenantBound && isModelScoped(rel.model, config)) {
+        const values = from.map((f) => {
+          const v = node[f];
+          return isPlainObject(v) && 'set' in v ? v.set : v;
+        });
+        if (values.some((v) => v !== undefined) && !values.includes(null)) {
+          // Partial composite keys and atomic operators such as `{ increment }` leave the target unknown.
+          const known = values.every((v) => v !== undefined && !isPlainObject(v));
+          found.push({
+            model: rel.model,
+            field: from.join(', '),
+            ...(known
+              ? {
+                  target: Object.fromEntries(
+                    from.map((_, i) => [rel.toFields?.[i] ?? 'id', values[i]])
+                  ),
+                }
+              : {}),
+          });
+        }
+      }
+
+      const write = node[name];
+      if (!isPlainObject(write)) continue;
+      walk(write.create, rel.model);
+      if (isPlainObject(write.createMany)) walk(write.createMany.data, rel.model);
+      for (const verb of ['connectOrCreate', 'update', 'updateMany', 'upsert'] as const) {
+        const items = Array.isArray(write[verb]) ? write[verb] : [write[verb]];
+        for (const item of items) {
+          if (!isPlainObject(item)) continue;
+          if (verb === 'update' && !isPlainObject(item.data)) walk(item, rel.model);
+          walk(item.data, rel.model);
+          walk(item.create, rel.model);
+          walk(item.update, rel.model);
+        }
+      }
+    }
+  };
+  walk(data, rootModel);
+  return found;
+}
+
+/**
+ * Relations of a root update whose current rows decide whether the write is safe: `set` detaches rows
+ * that are not listed, and a to-one `upsert` updates whatever is attached. Prisma can filter neither.
+ */
+export function relationsToLookUp(
+  data: unknown,
+  model: string | undefined,
+  config: ResolvedScopeConfig
+): Array<{ readonly name: string; readonly model: string; readonly many: boolean }> {
+  if (!isPlainObject(data)) return [];
+  return Object.entries(data).flatMap(([name, write]) => {
+    if (!isPlainObject(write) || (write.set === undefined && write.upsert === undefined)) return [];
+    const rel = relationOf(config, model, name);
+    if (!rel || !isModelScoped(rel.model, config)) return [];
+    const many = rel.kind !== 'one';
+    return many === (write.set !== undefined) ? [{ name, model: rel.model, many }] : [];
+  });
+}
+
+export function collectCursors(
+  args: Record<string, unknown>,
+  config: ResolvedScopeConfig,
+  model: string | undefined
+): Array<{ readonly model: string; readonly node: Record<string, unknown> }> {
+  const found: Array<{ model: string; node: Record<string, unknown> }> = [];
+  const walk = (node: Record<string, unknown>, current: string | undefined): void => {
+    if (isPlainObject(node.cursor) && current && isModelScoped(current, config)) {
+      found.push({ model: current, node });
+    }
+    for (const selection of [node.include, node.select]) {
+      if (!isPlainObject(selection)) continue;
+      for (const [key, val] of Object.entries(selection)) {
+        const rel = isPlainObject(val) ? relationOf(config, current, key) : null;
+        if (rel) walk(val as Record<string, unknown>, rel.model);
+      }
+    }
+  };
+  walk(args, model);
+  return found;
 }
 
 /**
@@ -1762,6 +1978,9 @@ export function assertOwnership<T>(
     }
 
     if (!isPlainObject(node)) {
+      if (requireField && isRootRecord) {
+        fail('Ownership verification failed closed: result is not a record with a tenant field.');
+      }
       return;
     }
 
@@ -1829,4 +2048,32 @@ export function assertOwnership<T>(
   }
 
   return result;
+}
+
+/**
+ * Validates the `set_config` name/value pairs for an RLS transaction. A configured secondary
+ * setting without a value is an error: the policy would otherwise run with a stale or empty one.
+ */
+export function resolveRlsSettings(
+  options: { readonly settingName?: string; readonly secondarySettingName?: string },
+  tenantId: string,
+  secondaryTenantId: string | undefined
+): Array<readonly [name: string, value: string]> {
+  const settings: Array<readonly [string, string]> = [
+    [options.settingName ?? 'app.current_tenant_id', tenantId],
+  ];
+  if (options.secondarySettingName !== undefined) {
+    if (!secondaryTenantId) {
+      throw new MissingScopeContextError(
+        `RLS setting "${options.secondarySettingName}" needs secondaryTenantId; pass it via withScope().`
+      );
+    }
+    settings.push([options.secondarySettingName, secondaryTenantId]);
+  }
+  for (const [name] of settings) {
+    if (typeof name !== 'string' || !PG_SETTING_NAME_RE.test(name)) {
+      throw new Error(`Invalid PostgreSQL RLS setting name: "${name}". Expected "namespace.name".`);
+    }
+  }
+  return settings;
 }

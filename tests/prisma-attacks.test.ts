@@ -90,18 +90,48 @@ function applySelect(row: Row, select?: Record<string, unknown>): Record<string,
 function createMockPrisma(): MockPrismaClient {
   const db: Record<string, Row[]> = {
     Invoice: [
-      { id: 'inv_a1', tenantId: 'org_attacker', workspaceId: 'ws_a', amount: 100, isPublic: false, customerId: 'cust_shared', pii: 'OWN-PII' },
-      { id: 'inv_a2', tenantId: 'org_attacker', workspaceId: 'ws_b', amount: 250, isPublic: false, customerId: 'cust_shared', pii: 'WS-B-PII' },
-      { id: 'inv_v1', tenantId: 'org_victim', workspaceId: 'ws_v', amount: 99000, isPublic: true, pii: 'SSN-999-00-1111', customerId: 'cust_victim' },
-      { id: 'inv_v2', tenantId: 'org_victim', workspaceId: 'ws_v', amount: 42000, isPublic: false, pii: 'SSN-888-00-2222', customerId: 'cust_shared' },
+      {
+        id: 'inv_a1',
+        tenantId: 'org_attacker',
+        workspaceId: 'ws_a',
+        amount: 100,
+        isPublic: false,
+        customerId: 'cust_shared',
+        pii: 'OWN-PII',
+      },
+      {
+        id: 'inv_a2',
+        tenantId: 'org_attacker',
+        workspaceId: 'ws_b',
+        amount: 250,
+        isPublic: false,
+        customerId: 'cust_shared',
+        pii: 'WS-B-PII',
+      },
+      {
+        id: 'inv_v1',
+        tenantId: 'org_victim',
+        workspaceId: 'ws_v',
+        amount: 99000,
+        isPublic: true,
+        pii: 'SSN-999-00-1111',
+        customerId: 'cust_victim',
+      },
+      {
+        id: 'inv_v2',
+        tenantId: 'org_victim',
+        workspaceId: 'ws_v',
+        amount: 42000,
+        isPublic: false,
+        pii: 'SSN-888-00-2222',
+        customerId: 'cust_shared',
+      },
     ],
     Customer: [
       { id: 'cust_shared', tenantId: 'org_attacker', workspaceId: 'ws_a', name: 'Shared Lookup' },
       { id: 'cust_victim', tenantId: 'org_victim', workspaceId: 'ws_v', name: 'Victim Customer' },
     ],
-    Plan: [
-      { id: 'plan_pro', tenantId: 'global', name: 'Pro Plan' },
-    ],
+    Plan: [{ id: 'plan_pro', tenantId: 'global', name: 'Pro Plan' }],
   };
 
   const txTrace: string[] = [];
@@ -115,20 +145,36 @@ function createMockPrisma(): MockPrismaClient {
     // FIX-04: Enforce real Prisma WhereUniqueInput rule on update/delete/upsert
     if (op === 'update' || op === 'delete' || op === 'upsert') {
       if (!where || typeof where.id !== 'string') {
-        throw new Error(`PrismaClientValidationError: ${model}.${op} requires a top-level unique key (id) in WhereUniqueInput.`);
+        throw new Error(
+          `PrismaClientValidationError: ${model}.${op} requires a top-level unique key (id) in WhereUniqueInput.`
+        );
       }
     }
 
     // FIX-09: Enforce real Prisma rule rejecting { where } on non-nullable to-one include
-    if (include && include.customer && typeof include.customer === 'object' && 'where' in (include.customer as Record<string, unknown>)) {
-      throw new Error('PrismaClientValidationError: Unknown argument `where` on to-one relation `customer`.');
+    if (
+      include &&
+      include.customer &&
+      typeof include.customer === 'object' &&
+      'where' in (include.customer as Record<string, unknown>)
+    ) {
+      throw new Error(
+        'PrismaClientValidationError: Unknown argument `where` on to-one relation `customer`.'
+      );
     }
 
     const resolveCustomerRel = (row: Row, relSpec: unknown): Record<string, unknown> | null => {
       const foundCust = db.Customer!.find((c) => c.id === row.customerId) ?? null;
       if (!foundCust) return null;
-      if (relSpec && typeof relSpec === 'object' && 'select' in (relSpec as Record<string, unknown>)) {
-        return applySelect(foundCust, (relSpec as Record<string, unknown>).select as Record<string, unknown>);
+      if (
+        relSpec &&
+        typeof relSpec === 'object' &&
+        'select' in (relSpec as Record<string, unknown>)
+      ) {
+        return applySelect(
+          foundCust,
+          (relSpec as Record<string, unknown>).select as Record<string, unknown>
+        );
       }
       return { ...foundCust };
     };
@@ -240,14 +286,16 @@ function createMockPrisma(): MockPrismaClient {
     const modelHook = ext?.query?.$allModels?.$allOperations;
     const rootHook = ext?.query?.$allOperations;
 
-    const buildOp = (modelName: string, op: string) => async (args: Record<string, unknown> = {}) => {
-      txTrace.push(`${txTag}:${modelName}.${op}`);
-      const exec = async (finalArgs: Record<string, unknown>) => runRaw(modelName, op, finalArgs);
-      if (modelHook) {
-        return modelHook({ model: modelName, operation: op, args, query: exec });
-      }
-      return exec(args);
-    };
+    const buildOp =
+      (modelName: string, op: string) =>
+      async (args: Record<string, unknown> = {}) => {
+        txTrace.push(`${txTag}:${modelName}.${op}`);
+        const exec = async (finalArgs: Record<string, unknown>) => runRaw(modelName, op, finalArgs);
+        if (modelHook) {
+          return modelHook({ model: modelName, operation: op, args, query: exec });
+        }
+        return exec(args);
+      };
 
     const buildDelegate = (modelName: string): MockDelegate => ({
       findMany: buildOp(modelName, 'findMany'),
@@ -288,7 +336,11 @@ function createMockPrisma(): MockPrismaClient {
           return 1;
         };
         if (rootHook) {
-          return rootHook({ operation: '$executeRaw', args: { strings, setting, value }, query: exec });
+          return rootHook({
+            operation: '$executeRaw',
+            args: { strings, setting, value },
+            query: exec,
+          });
         }
         return exec();
       },
@@ -334,7 +386,10 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
     const attackWhere = { OR: [{ isPublic: true }, { id: 'inv_v2' }] };
 
     const leaked = (await raw.invoice.findMany({ where: attackWhere })) as Row[];
-    assert.equal(leaked.some((r) => r.tenantId === 'org_victim'), true);
+    assert.equal(
+      leaked.some((r) => r.tenantId === 'org_victim'),
+      true
+    );
 
     const safe = (await withTenant('org_attacker', () =>
       guarded.invoice.findMany({ where: attackWhere })
@@ -359,13 +414,21 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
     const raw = createMockPrisma();
     const guarded = scopePrisma(raw, baseConfig);
 
-    const leaked = (await raw.customer.findMany({ include: { invoices: true } })) as Array<Row & { invoices: Row[] }>;
-    assert.equal(leaked[0]!.invoices.some((i) => i.tenantId === 'org_victim'), true);
+    const leaked = (await raw.customer.findMany({ include: { invoices: true } })) as Array<
+      Row & { invoices: Row[] }
+    >;
+    assert.equal(
+      leaked[0]!.invoices.some((i) => i.tenantId === 'org_victim'),
+      true
+    );
 
     const safe = (await withTenant('org_attacker', () =>
       guarded.customer.findMany({ include: { invoices: true } })
     )) as Array<Row & { invoices: Row[] }>;
-    assert.equal(safe[0]!.invoices.every((i) => i.tenantId === 'org_attacker'), true);
+    assert.equal(
+      safe[0]!.invoices.every((i) => i.tenantId === 'org_attacker'),
+      true
+    );
   });
 
   it('FIX-01 & Vector 5: findUnique defaults to downgrade AND post-check cannot be bypassed when select omits tenantId', async () => {
@@ -375,7 +438,10 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
 
     // Default strategy is now 'downgrade' -> returns null safely
     const defaultResult = await withTenant('org_attacker', () =>
-      defaultGuarded.invoice.findUnique({ where: { id: 'inv_v1' }, select: { id: true, pii: true } })
+      defaultGuarded.invoice.findUnique({
+        where: { id: 'inv_v1' },
+        select: { id: true, pii: true },
+      })
     );
     assert.equal(defaultResult, null);
 
@@ -420,13 +486,19 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
         ),
       /RecordNotFound/
     );
-    assert.equal(((await raw.invoice.findUnique({ where: { id: 'inv_v1' } })) as Row).amount, 99000);
+    assert.equal(
+      ((await raw.invoice.findUnique({ where: { id: 'inv_v1' } })) as Row).amount,
+      99000
+    );
 
     // Atomic { set } tenant reassignment throws CrossTenantSpoofError
     await assert.rejects(
       () =>
         withTenant('org_attacker', () =>
-          guarded.invoice.update({ where: { id: 'inv_a1' }, data: { tenantId: { set: 'org_victim' } } })
+          guarded.invoice.update({
+            where: { id: 'inv_a1' },
+            data: { tenantId: { set: 'org_victim' } },
+          })
         ),
       CrossTenantSpoofError
     );
@@ -512,7 +584,10 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
       RawQueryBlockedError
     );
 
-    assert.throws(() => unsafeBypass({ reason: 'tmp', actor: 'admin' }, () => true), BypassAuditError);
+    assert.throws(
+      () => unsafeBypass({ reason: 'tmp', actor: 'admin' }, () => true),
+      BypassAuditError
+    );
 
     // 2-arg unsafeBypass (no inline callback) MUST fire config.onBypass
     await unsafeBypass({ reason: 'annual compliance export', actor: 'admin:chandra' }, async () => {
@@ -532,10 +607,7 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
     });
 
     // Deprecated postgresRls option on scopePrisma fails loudly at startup
-    assert.throws(
-      () => scopePrisma(raw, { ...baseConfig, postgresRls: true }),
-      /withPrismaRls/
-    );
+    assert.throws(() => scopePrisma(raw, { ...baseConfig, postgresRls: true }), /withPrismaRls/);
 
     await withTenant('org_attacker', () =>
       withPrismaRls(guarded, async (tx) => {
@@ -626,12 +698,20 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
     });
 
     await shadow.invoice.findMany();
-    await withTenant('org_attacker', () => shadow.invoice.findMany({ where: { tenantId: 'org_victim' } }));
+    await withTenant('org_attacker', () =>
+      shadow.invoice.findMany({ where: { tenantId: 'org_victim' } })
+    );
     await withTenant('org_attacker', () => shadow.$queryRawUnsafe('SELECT 1'));
 
     assert.deepEqual(
       violations.map((v) => v.code),
-      ['MISSING_CONTEXT', 'CROSS_TENANT_SPOOF', 'RAW_QUERY_BLOCKED']
+      [
+        'MISSING_CONTEXT',
+        'CROSS_TENANT_SPOOF',
+        'OWNERSHIP_MISMATCH',
+        'OWNERSHIP_MISMATCH',
+        'RAW_QUERY_BLOCKED',
+      ]
     );
     assert.ok(violations.every((v) => v.mode === 'shadow' && typeof v.stack === 'string'));
   });

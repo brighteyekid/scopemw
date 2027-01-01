@@ -67,7 +67,8 @@ function createMockPrisma(
       rlsExecs.push(args);
       return 1;
     },
-    $transaction: (async (fn: (tx: PrismaLikeClient) => Promise<unknown>) => fn(baseClient)) as PrismaLikeClient['$transaction'],
+    $transaction: (async (fn: (tx: PrismaLikeClient) => Promise<unknown>) =>
+      fn(baseClient)) as PrismaLikeClient['$transaction'],
     privateNote: {
       count: async ({ where }: { where: Record<string, unknown> }) => {
         dbCalls++;
@@ -256,21 +257,37 @@ describe('Security R7 Hardening', () => {
 
     // Transitive inheritance: editor -> viewer -> findMany
     assert.equal(
-      evaluate({ ctx: { tenantId: 'org_a', roles: ['editor'] }, model: 'Invoice', operation: 'findMany' }),
+      evaluate({
+        ctx: { tenantId: 'org_a', roles: ['editor'] },
+        model: 'Invoice',
+        operation: 'findMany',
+      }),
       true
     );
     // Cycle safety: cycleA -> cycleB -> cycleA terminates cleanly and denies ungranted op
     assert.equal(
-      evaluate({ ctx: { tenantId: 'org_a', roles: ['cycleA'] }, model: 'Invoice', operation: 'delete' }),
+      evaluate({
+        ctx: { tenantId: 'org_a', roles: ['cycleA'] },
+        model: 'Invoice',
+        operation: 'delete',
+      }),
       false
     );
     // modelRoles allowlist blocks editor on Billing
     assert.equal(
-      evaluate({ ctx: { tenantId: 'org_a', roles: ['editor'] }, model: 'Billing', operation: 'findMany' }),
+      evaluate({
+        ctx: { tenantId: 'org_a', roles: ['editor'] },
+        model: 'Billing',
+        operation: 'findMany',
+      }),
       false
     );
     assert.equal(
-      evaluate({ ctx: { tenantId: 'org_a', roles: ['admin'] }, model: 'Billing', operation: 'delete' }),
+      evaluate({
+        ctx: { tenantId: 'org_a', roles: ['admin'] },
+        model: 'Billing',
+        operation: 'delete',
+      }),
       true
     );
     // Fail-closed when roles missing or empty
@@ -285,7 +302,10 @@ describe('Security R7 Hardening', () => {
     mock.setProxy(scopedPrisma as unknown as PrismaLikeClient);
 
     await assert.rejects(
-      () => withScope({ tenantId: 'org_a', roles: ['viewer'] }, () => scopedPrisma.invoice.update({ where: { id: '1' }, data: { amount: 5 } })),
+      () =>
+        withScope({ tenantId: 'org_a', roles: ['viewer'] }, () =>
+          scopedPrisma.invoice.update({ where: { id: '1' }, data: { amount: 5 } })
+        ),
       PolicyDeniedError
     );
     await withScope({ tenantId: 'org_a', roles: ['editor'] }, () =>
@@ -339,7 +359,8 @@ describe('Security R7 Hardening', () => {
       // Undeclared organizationOrderId, parent_id, and { set: 'ord_VICTIM' } fail with 0 DB calls
       mock.resetDbCalls();
       await assert.rejects(
-        () => scopedPrisma.comment.create({ data: { id: 'c1', organizationOrderId: 'ord_VICTIM' } }),
+        () =>
+          scopedPrisma.comment.create({ data: { id: 'c1', organizationOrderId: 'ord_VICTIM' } }),
         CrossTenantSpoofError
       );
       await assert.rejects(
@@ -347,7 +368,11 @@ describe('Security R7 Hardening', () => {
         CrossTenantSpoofError
       );
       await assert.rejects(
-        () => scopedPrisma.comment.update({ where: { id: 'c1' }, data: { organizationOrderId: { set: 'ord_VICTIM' } } }),
+        () =>
+          scopedPrisma.comment.update({
+            where: { id: 'c1' },
+            data: { organizationOrderId: { set: 'ord_VICTIM' } },
+          }),
         CrossTenantSpoofError
       );
       assert.equal(mock.getDbCalls(), 0);
@@ -383,9 +408,13 @@ describe('Security R7 Hardening', () => {
       });
       await withTenant('org_a', async () => {
         assert.throws(() => {
-          (scopedDrizzle as unknown as typeof db)
-            .insert(invoices)
-            .values({ id: 'inv_x', tenantId: 'org_a', customerId: 'cust_a', amount: 10, secretParentId: 'p_victim' } as any);
+          (scopedDrizzle as unknown as typeof db).insert(invoices).values({
+            id: 'inv_x',
+            tenantId: 'org_a',
+            customerId: 'cust_a',
+            amount: 10,
+            secretParentId: 'p_victim',
+          } as any);
         }, CrossTenantSpoofError);
       });
     } finally {
@@ -406,14 +435,18 @@ describe('Security R7 Hardening', () => {
     assert.ok(readRes);
 
     // Destructive writes enforce context + spoof checks
-    await assert.rejects(() => scopedPrisma.invoice.delete({ where: { id: 'inv_b' } }), MissingScopeContextError);
+    await assert.rejects(
+      () => scopedPrisma.invoice.delete({ where: { id: 'inv_b' } }),
+      MissingScopeContextError
+    );
     await withTenant('org_a', async () => {
       await assert.rejects(
         () => scopedPrisma.invoice.deleteMany({ where: { tenantId: 'org_b' } }),
         CrossTenantSpoofError
       );
       await assert.rejects(
-        () => scopedPrisma.invoice.updateMany({ where: { tenantId: 'org_b' }, data: { amount: 0 } }),
+        () =>
+          scopedPrisma.invoice.updateMany({ where: { tenantId: 'org_b' }, data: { amount: 0 } }),
         CrossTenantSpoofError
       );
     });
@@ -460,7 +493,9 @@ describe('Security R7 Hardening', () => {
           .set({ amount: 999 })
           .where(eq(invoices.id, 'inv_b'))
       );
-      const invB = sqlite.prepare('SELECT amount FROM invoices WHERE id = ?').get('inv_b') as { amount: number };
+      const invB = sqlite.prepare('SELECT amount FROM invoices WHERE id = ?').get('inv_b') as {
+        amount: number;
+      };
       assert.equal(invB.amount, 250);
 
       // onConflictDoUpdate cannot overwrite org_b
@@ -470,7 +505,9 @@ describe('Security R7 Hardening', () => {
           .values({ id: 'inv_b', tenantId: 'org_a', customerId: 'cust_a', amount: 777 })
           .onConflictDoUpdate({ target: invoices.id, set: { amount: 777 } })
       );
-      const invBAfter = sqlite.prepare('SELECT amount FROM invoices WHERE id = ?').get('inv_b') as { amount: number };
+      const invBAfter = sqlite.prepare('SELECT amount FROM invoices WHERE id = ?').get('inv_b') as {
+        amount: number;
+      };
       assert.equal(invBAfter.amount, 250);
 
       // Delete cannot remove org_b
@@ -539,8 +576,9 @@ describe('Security R7 Hardening', () => {
       const allowlistDrizzle = createScopedDrizzle(db as unknown as DrizzleLikeDb, {
         allowedBypassActors: ['cron:billing'],
       });
-      const okRows = await unsafeBypass({ reason: 'nightly reconciliation', actor: 'cron:billing' }, () =>
-        (allowlistDrizzle as unknown as typeof db).select().from(invoices)
+      const okRows = await unsafeBypass(
+        { reason: 'nightly reconciliation', actor: 'cron:billing' },
+        () => (allowlistDrizzle as unknown as typeof db).select().from(invoices)
       );
       assert.equal(okRows.length, 3);
 
@@ -564,9 +602,7 @@ describe('Security R7 Hardening', () => {
         },
       };
       const scopedPg = createScopedDrizzle(mockPgDrizzle, { allowBypass: false });
-      await withTenant('org_a', () =>
-        withDrizzleRls(scopedPg, async () => 'ok', { driver: 'pg' })
-      );
+      await withTenant('org_a', () => withDrizzleRls(scopedPg, async () => 'ok', { driver: 'pg' }));
       assert.equal(rlsQueries.length, 1);
     } finally {
       sqlite.close();

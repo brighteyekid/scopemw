@@ -1,0 +1,63 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../node_modules/.scopemw/sqlite"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("SCOPEMW_SQLITE_URL")
+}
+
+model Tenant {
+  id       String    @id
+  name     String
+  projects Project[]
+}
+
+// Global catalogue shared by every tenant (excluded from scoping).
+model Plan {
+  id        String     @id
+  name      String
+  customers Customer[]
+}
+
+model Customer {
+  id         String    @id @default(cuid())
+  tenantId   String
+  name       String
+  secretNote String    @default("")
+  planId     String?
+  plan       Plan?     @relation(fields: [planId], references: [id])
+  invoices   Invoice[]
+}
+
+model Invoice {
+  id         String    @id @default(cuid())
+  tenantId   String
+  amount     Int       @default(0)
+  pii        String    @default("")
+  isPublic   Boolean   @default(false)
+  meta       String?
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id])
+  payments   Payment[]
+
+  @@unique([id, tenantId])
+}
+
+model Payment {
+  id        String   @id @default(cuid())
+  tenantId  String
+  userId    String   @default("")
+  amount    Int      @default(0)
+  invoiceId String?
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id])
+}
+
+// tenantId is itself a foreign key, the most common SaaS schema.
+model Project {
+  id       String @id @default(cuid())
+  name     String
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+}

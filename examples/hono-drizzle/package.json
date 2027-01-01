@@ -1,0 +1,15 @@
+{
+  "name": "scopemw-example-hono-drizzle",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.0",
+    "better-sqlite3": "^11.10.0",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.9.0",
+    "scopemw": "^0.2.0"
+  }
+}

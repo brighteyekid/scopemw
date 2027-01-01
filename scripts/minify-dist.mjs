@@ -10,12 +10,13 @@ function compactDts(dir) {
       compactDts(full);
     } else if (entry.name.endsWith('.d.ts')) {
       const dts = fs.readFileSync(full, 'utf8');
-      const compact = dts
-        .replace(/\/\*\*[\s\S]*?\*\//g, '')
-        .replace(/^\s*\/\/.*$/gm, '')
-        .replace(/^\s+/gm, '')
-        .replace(/\n{2,}/g, '\n')
-        .trim() + '\n';
+      const compact =
+        dts
+          .replace(/\/\*\*[\s\S]*?\*\//g, '')
+          .replace(/^\s*\/\/.*$/gm, '')
+          .replace(/^\s+/gm, '')
+          .replace(/\n{2,}/g, '\n')
+          .trim() + '\n';
       fs.writeFileSync(full, compact);
     } else if (entry.name.endsWith('.js')) {
       fs.unlinkSync(full);
@@ -26,6 +27,9 @@ function compactDts(dir) {
 // 1. Compact .d.ts files emitted by tsc and remove unbundled intermediate .js files
 compactDts(path.resolve('dist/esm'));
 compactDts(path.resolve('dist/cjs'));
+
+// CommonJS consumers under node16/nodenext need declarations inside a "type": "commonjs" scope
+fs.cpSync('dist/esm', 'dist/cjs', { recursive: true });
 
 // 2. Build single canonical CJS bundle (eliminates dual-package AsyncLocalStorage hazard + cuts tarball ~45%)
 buildSync({
@@ -60,6 +64,7 @@ const adapters = {
     'getScopeContext',
     'requireTenantId',
     'unsafeBypass',
+    'unsafeSwitchTenant',
     'withScope',
     'withTenant',
   ],
@@ -70,6 +75,7 @@ const adapters = {
     'getScopeContext',
     'requireTenantId',
     'unsafeBypass',
+    'unsafeSwitchTenant',
     'withScope',
     'withTenant',
   ],
@@ -81,6 +87,7 @@ const adapters = {
     'getScopeContext',
     'requireTenantId',
     'unsafeBypass',
+    'unsafeSwitchTenant',
     'withScope',
     'withTenant',
   ],

@@ -1,0 +1,30 @@
+name: Report a bug
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please search the [existing issues](https://github.com/brighteyekid/scopemw/issues) first. If a query can reach another tenant's data, report it [privately](https://github.com/brighteyekid/scopemw/security/advisories/new).
+  - type: textarea
+    attributes:
+      label: To reproduce
+      description: The smallest scopemw configuration and query that show the problem.
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Current and expected behavior
+      description: What happened, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Versions
+      placeholder: scopemw 0.2.0, Prisma 6.12, Express 5, Node.js 22
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Anything else?
+      description: Logs, the relevant part of your schema, or other context.

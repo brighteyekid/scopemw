@@ -1,41 +1,28 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
-Security fixes are maintained for the following release lines:
+| Version | Supported                                              |
+| ------- | ------------------------------------------------------ |
+| 0.2.x   | Yes                                                    |
+| 0.1.0   | No. It has known cross-tenant bypasses; please upgrade |
 
-| Version | Supported |
-| ------- | --------- |
-| `0.1.x` | Yes       |
-| `< 0.1` | No        |
+## Report a vulnerability
 
-## Reporting a Vulnerability
+Please [report it privately on GitHub](https://github.com/brighteyekid/scopemw/security/advisories/new). Do not open a public issue.
 
-Do **not** open a public GitHub issue for security vulnerabilities.
+Include the scopemw, Node.js and ORM versions, and the smallest query that shows the problem. We aim to reply within 48 hours, and to have a fix or a plan within 7 days for serious reports.
 
-Instead, report vulnerabilities privately through either channel:
+## In scope
 
-1. **GitHub Security Advisories (preferred):** [https://github.com/brighteyekid/scopemw/security/advisories/new](https://github.com/brighteyekid/scopemw/security/advisories/new)
-2. **Maintainer contact:** Open a private security report via the maintainer profile at [https://github.com/brighteyekid](https://github.com/brighteyekid).
+- Reading, changing, creating or deleting another tenant's rows through a scoped client in `enforce` mode
+- A tenant that leaks between requests or jobs
+- `unsafeBypass()` or `unsafeSwitchTenant()` working without an audit entry, or when it is turned off
+- A way to guess another tenant's data from counts, order, cursors or errors
 
-Include:
-- Affected `scopemw` version, Node.js version, and ORM/framework adapter (`prisma`, `drizzle`, `express`, `fastify`, `hono`, `next`).
-- Minimal reproduction snippet or query payload demonstrating the cross-tenant bypass.
-- Expected vs. actual isolation behavior.
+## Out of scope
 
-We aim to acknowledge reports within 48 hours and provide a fix or mitigation plan within 7 days for confirmed critical/high findings.
-
-## Threat Model & Scope
-
-### In Scope
-- Cross-tenant data reads, updates, deletes, or inserts bypassing `enforce` mode in `scopePrisma` or `createScopedDrizzle`.
-- `AsyncLocalStorage` context leakage or cross-request tenant drift across concurrent async workloads or HTTP adapters.
-- Bypassing `unsafeBypass()` audit hooks or leaking internal RLS bypass primitives on public package exports.
-- Nested write (`create`, `createMany`, `connect`, `connectOrCreate`, `set`, `disconnect`, `update`, `upsert`, `delete`), nested `include`/`select`, or relation filter (`is`, `isNot`, `some`, `every`, `none`) cross-tenant leaks.
-- Prototype pollution or AST-depth bypasses in query inspection.
-
-### Security Scope & Trust Boundaries
-- **External graph/ReBAC engines:** `scopemw` provides `actorField`/`actorScopedModels`/`actorBypassRoles`, in-process `createPolicyEvaluator()` (`rolePermissions`, `roleInherits`, `modelRoles`), and sync/async `authorize()` (`PolicyDeniedError`) to integrate OPA, SpiceDB, or OpenFGA without bundling an external engine.
-- **Raw foreign-key scalars:** Declared FKs in `foreignKeyMap` enforce batched `mode: 'verify'` (including `actorField` on Prisma) or zero-query `mode: 'reject'`; `strictForeignKeys: true` (with `allowedScalarIdFields`) closes undeclared `*Id`/`*_id` scalars. Pair with composite FKs or PostgreSQL RLS (`withPrismaRls` / `withDrizzleRls`).
-- **`shadow` mode:** Intentionally observe-only for Day-1 telemetry; enforce destructive ops immediately via `enforceOperations` and critical tables via `modelModes`.
-- **Governed `unsafeBypass()`:** Explicit opt-out blocks audit via SIEM hooks and can be disabled (`allowBypass: false`) or restricted (`allowedBypassActors`) per client.
+- User input passed to `sql.raw()`
+- Queries on a client that is not wrapped
+- A `resolveTenant` that trusts unverified input
+- The [documented limits](https://scopemw.vercel.app/docs/security#limits)

@@ -1,21 +1,24 @@
 import {
-  enterScope,
   getScopeContext,
   requireTenantId,
   unsafeBypass,
+  unsafeSwitchTenant,
   withScope,
   withTenant,
 } from '../context.js';
 import { MissingScopeContextError } from '../errors.js';
 import type { TenantContext } from '../types.js';
 
-export { getScopeContext, requireTenantId, unsafeBypass, withScope, withTenant };
+export {
+  getScopeContext,
+  requireTenantId,
+  unsafeBypass,
+  unsafeSwitchTenant,
+  withScope,
+  withTenant,
+};
 
-export type ResolvedTenantInput =
-  | string
-  | Omit<TenantContext, 'bypass'>
-  | null
-  | undefined;
+export type ResolvedTenantInput = string | Omit<TenantContext, 'bypass'> | null | undefined;
 
 export type TenantResolver<TReq = unknown> = (
   req: TReq
@@ -102,8 +105,8 @@ export function expressScopeMiddleware<
 
     // Synchronous fast path: zero microtask overhead when resolveTenant is sync
     if (isThenable(result)) {
-      // Second then(): a throw inside finish() must reach the framework, not become an unhandled rejection
-      result.then(finish).then(undefined, (err) => next(err));
+      // The second then() also catches what finish() throws; otherwise the request would hang.
+      result.then(finish).then(undefined, next);
     } else {
       finish(result);
     }
@@ -129,8 +132,8 @@ export interface FastifyScopeOptions<
 }
 
 /**
- * Callback-style Fastify `onRequest` / `preHandler` hook using `AsyncLocalStorage.enterWith()`
- * so tenant context persists across multi-tick async Fastify lifecycle hooks and route handlers.
+ * Callback-style Fastify hook for any stage from `onRequest` to `preHandler`. Everything after it
+ * runs inside `AsyncLocalStorage.run()`, so the scope ends with the request.
  */
 export function fastifyScopeHook<
   TReq = unknown,
@@ -154,23 +157,27 @@ export function fastifyScopeHook<
         done(new MissingScopeContextError('Tenant context could not be resolved.'));
         return;
       }
-      enterScope(resolved);
-      done();
+      runWithResolved(resolved, () => done());
     };
+    const fail = (err: unknown): void => done(err instanceof Error ? err : new Error(String(err)));
 
     let result: ResolvedTenantInput | Promise<ResolvedTenantInput>;
     try {
       result = options.resolveTenant(req);
     } catch (err) {
-      done(err instanceof Error ? err : new Error(String(err)));
+      fail(err);
       return;
     }
 
     if (isThenable(result)) {
-      // Second then(): a throw inside finish() must reach the framework, not become an unhandled rejection
-      result.then(finish).then(undefined, (err) => done(err instanceof Error ? err : new Error(String(err))));
-    } else {
+      result.then(finish).then(undefined, fail);
+      return;
+    }
+    // Fastify does not catch synchronous throws from callback hooks; they would end the process.
+    try {
       finish(result);
+    } catch (err) {
+      fail(err);
     }
   };
 }
@@ -231,9 +238,7 @@ export function withTenantAction<TArgs extends unknown[], TResult>(
   return async (...args: TArgs): Promise<TResult> => {
     const resolved = await resolveTenant(...args);
     if (!isValidResolved(resolved)) {
-      throw new MissingScopeContextError(
-        'Tenant context could not be resolved for Server Action.'
-      );
+      throw new MissingScopeContextError('Tenant context could not be resolved for Server Action.');
     }
     return runWithResolved(resolved, () => serverActionFn(...args));
   };

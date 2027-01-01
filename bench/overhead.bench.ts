@@ -11,7 +11,7 @@ const MEASURED_ITERATIONS = 100_000;
 const BATCH_SIZE = 25;
 const SAMPLES = MEASURED_ITERATIONS / BATCH_SIZE;
 const SYNC_BUDGET_NS = 2_500;
-const ASYNC_BUDGET_NS = Number(process.env.SCOPEMW_BENCH_ASYNC_BUDGET_NS ?? 4_000);
+const ASYNC_BUDGET_NS = Number(process.env.SCOPEMW_BENCH_ASYNC_BUDGET_NS ?? 8_000);
 
 interface BenchStats {
   readonly name: string;

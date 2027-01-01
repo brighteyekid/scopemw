@@ -8,7 +8,9 @@ import {
   expressScopeMiddleware,
   fastifyScopeHook,
   honoScopeMiddleware,
+  MissingScopeContextError,
   requireTenantId,
+  withTenantAction,
 } from '../src/index.js';
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -18,7 +20,9 @@ const STORE: Record<string, string> = {
   org_beta: 'SECRET_BETA_DATA',
 };
 
-async function runStaggeredTenantWork(reqIndex: number): Promise<{ tenantId: string; secret: string }> {
+async function runStaggeredTenantWork(
+  reqIndex: number
+): Promise<{ tenantId: string; secret: string }> {
   const t0 = requireTenantId();
   await delay(1 + (reqIndex % 10));
   const t1 = requireTenantId();
@@ -202,5 +206,98 @@ describe('Real-Engine Integration: Express, Fastify & Hono 300-way Concurrency L
     } finally {
       await fastify.close();
     }
+  });
+});
+
+describe('HTTP adapters: 100 randomized requests across 10 tenants', () => {
+  const TENANTS = Array.from({ length: 10 }, (_, i) => `org_${i}`);
+  const resolveTenant = async (req: { headers: Record<string, unknown> }) => {
+    await delay(Math.random() * 5);
+    return req.headers['x-verified-org'] as string;
+  };
+  const work = async (): Promise<string[]> => {
+    const seen = [requireTenantId()];
+    for (let i = 0; i < 8; i++) {
+      await (Math.random() < 0.5 ? delay(Math.random() * 8) : Promise.resolve());
+      await new Promise<void>((resolve) =>
+        Math.random() < 0.5 ? setImmediate(resolve) : queueMicrotask(resolve)
+      );
+      seen.push(requireTenantId());
+    }
+    return seen;
+  };
+  const storm = async (send: (tenant: string) => Promise<string[]>): Promise<void> => {
+    await Promise.all(
+      Array.from({ length: 100 }, async (_, i) => {
+        const tenant = TENANTS[i % TENANTS.length]!;
+        assert.deepEqual(await send(tenant), Array(9).fill(tenant));
+      })
+    );
+  };
+  // A body larger than one socket chunk: the scope must survive body parsing.
+  const body = JSON.stringify({ x: 'y'.repeat(100_000) });
+  const post = (url: string) => async (tenant: string) =>
+    (await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-verified-org': tenant },
+      body,
+    }).then((r) => r.json())) as string[];
+
+  it('Express', async () => {
+    const app = express();
+    app.use(expressScopeMiddleware({ resolveTenant }) as unknown as express.RequestHandler);
+    app.use(express.json({ limit: '1mb' }));
+    app.post('/', async (_req, res) => void res.json(await work()));
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    try {
+      await storm(post(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`));
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it('Fastify, from every hook stage', async () => {
+    for (const hook of ['onRequest', 'preValidation', 'preHandler'] as const) {
+      const app = Fastify({ forceCloseConnections: true });
+      app.addHook(hook as 'onRequest', fastifyScopeHook({ resolveTenant }) as never);
+      app.post('/', () => work());
+      const url = await app.listen({ port: 0, host: '127.0.0.1' });
+      try {
+        await storm(post(url));
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  it('Hono', async () => {
+    const app = new Hono();
+    app.use(
+      honoScopeMiddleware({
+        resolveTenant: (c: any) =>
+          resolveTenant({ headers: { 'x-verified-org': c.req.header('x-verified-org') } }),
+      }) as never
+    );
+    app.post('/', async (c) => c.json(await work()));
+    await storm(
+      async (tenant) =>
+        (await (
+          await app.request('/', { method: 'POST', headers: { 'x-verified-org': tenant } })
+        ).json()) as string[]
+    );
+  });
+
+  it('Next.js server actions', async () => {
+    const action = withTenantAction(
+      (tenant: string) => resolveTenant({ headers: { 'x-verified-org': tenant } }),
+      () => work()
+    );
+    await storm(action);
+  });
+
+  it('no adapter leaves a scope behind', () => {
+    assert.throws(() => requireTenantId(), MissingScopeContextError);
   });
 });
