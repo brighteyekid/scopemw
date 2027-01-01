@@ -30,11 +30,6 @@
   ],
   "redirects": [
     {
-      "source": "/:image(og-card|preview-simulator|preview-terminal|preview-matrix).png",
-      "destination": "/opengraph-image.png",
-      "permanent": false
-    },
-    {
       "source": "/docs",
       "destination": "/docs/getting-started",
       "permanent": false

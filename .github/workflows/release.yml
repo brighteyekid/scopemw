@@ -33,6 +33,11 @@ jobs:
       - name: Publish
         # CI above already ran every check that prepublishOnly would repeat.
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$(npm view "scopemw@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "scopemw@$version is already on npm"
+            exit 0
+          fi
           npm install --global npm@11
           npm publish --ignore-scripts --provenance --access public
       - name: Create the GitHub release
