@@ -44,6 +44,10 @@ DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres npm test
 | `npm run bench:compare`        | Run the attacks on a real database   |
 | `npm run dev --prefix website` | Run the website locally              |
 
+## Website deployment
+
+Vercel builds the static site in `website` and deploys `main`. `vercel.json` names a static framework (`eleventy`) on purpose: without one, Vercel sees Express in the development dependencies, treats the site as a server and answers unknown URLs with the home page.
+
 ## Pull requests
 
 - Add a test that fails without your change. For a bypass, use a real database.
