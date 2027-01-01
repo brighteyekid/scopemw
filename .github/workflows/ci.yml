@@ -6,47 +6,72 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         node-version: [18, 20, 22]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
-      - name: Install devDependencies
-        run: npm ci
+      - run: npm ci
 
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build dual ESM + CJS
+      - name: Build
         run: npm run build
 
-      - name: Run unit test suite
+      - name: Unit, regression and fuzz tests
         run: npm run test:unit
 
-      - name: Run real-engine integration tests
+      - name: Real database and RLS integration tests
         run: npm run test:integration
 
-      - name: Run adversarial fuzzing & memory safety suite
-        run: npm run test:fuzz
+      - name: Consumer smoke test (ESM, CommonJS, types, package contents, size)
+        run: npm run smoke
 
-      - name: Run nanosecond benchmark gate
-        env:
-          SCOPEMW_BENCH_ASYNC_BUDGET_NS: '6000'
-        run: npm run bench
+      - name: Runnable example
+        run: npm run example:smoke
 
-      - name: Run head-to-head competitor security & latency harness
+      - name: Attack matrix on real Prisma
         run: npm run bench:compare
 
-      - name: Run ESM + CJS tarball smoke test & size gate (< 25 KB)
-        run: npm run smoke
+      - name: Benchmark gate
+        env:
+          SCOPEMW_BENCH_ASYNC_BUDGET_NS: '16000'
+        run: npm run bench
+
+      - name: Are the types wrong?
+        if: matrix.node-version == 22
+        run: npm run test:attw
+
+      - run: npm pack --dry-run

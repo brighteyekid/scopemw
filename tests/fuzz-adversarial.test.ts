@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { CrossTenantSpoofError } from '../src/errors.js';
 import {
   guardNestedRelations,
   inspectWhereForSpoofing,
+  isPlainObject,
   resolveScopeConfig,
   withTenant,
   wrapWhereStrict,
@@ -122,10 +124,14 @@ describe('Adversarial Fuzzing & Memory-Safety Suite', () => {
     ];
 
     for (const input of exoticInputs) {
-      assert.doesNotThrow(() => {
-        inspectWhereForSpoofing(input, 'tenantId', 'org_attacker', 12);
-        wrapWhereStrict(input, 'tenantId', 'org_attacker');
-      });
+      assert.doesNotThrow(() => inspectWhereForSpoofing(input, 'tenantId', 'org_attacker', 12));
+      const isFilter = input === null || input === undefined || isPlainObject(input);
+      if (isFilter) {
+        assert.doesNotThrow(() => wrapWhereStrict(input, 'tenantId', 'org_attacker'));
+      } else {
+        // Silently dropping the filter would widen the query to everything the tenant owns.
+        assert.throws(() => wrapWhereStrict(input, 'tenantId', 'org_attacker'), CrossTenantSpoofError);
+      }
     }
 
     // Null-prototype spoof MUST still be detected

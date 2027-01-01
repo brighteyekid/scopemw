@@ -11,7 +11,7 @@ Because `scopemw` ships a single canonical CommonJS runtime bundle (`dist/cjs/in
 ## Context Primitives
 
 ```ts
-import { withTenant, withScope, enterScope, getScopeContext, requireTenantId } from 'scopemw';
+import { withTenant, withScope, unsafeSwitchTenant, getScopeContext, requireTenantId } from 'scopemw';
 
 // 1. Minimal tenant binding
 const invoices = await withTenant('org_acme', () => db.invoice.findMany());
@@ -28,21 +28,25 @@ const notes = await withScope(
   () => db.privateNote.findMany()
 );
 
-// 3. Framework-hook binding (used internally by fastifyScopeHook)
-enterScope({ tenantId: 'org_acme', actorId: 'usr_42', roles: ['viewer'] });
+// 3. Audited switch to another tenant from inside a scope
+await unsafeSwitchTenant({ reason: 'support impersonation', actor: 'usr_7' }, 'org_globex', () =>
+  db.invoice.findMany()
+);
 ```
 
 ## Fail-Closed Input Validation
 
 `buildFrozenContext()` validates every field before entering `AsyncLocalStorage` and throws `MissingScopeContextError` on invalid input:
 
-- `tenantId`: must be a non-empty string after `.trim()` and must not contain null bytes (`\0`).
+- `tenantId`: must be a non-empty string after `.trim()` and must not contain control characters.
 - `secondaryTenantId`, `actorId`, `requestId`: when provided (not `undefined`), must be non-empty trimmed strings (rejects numbers, objects, or whitespace-only strings).
 - `roles`: when provided, must be an array of non-empty strings; frozen via `Object.freeze([...])`.
 - The resulting `TenantContext` is frozen via `Object.freeze()` so downstream code cannot mutate `ctx.tenantId` or `ctx.roles` mid-request.
 
 ## Nested Scopes & Concurrency
 
-- Calling `withTenant('org_b', ...)` inside `withTenant('org_a', ...)` isolates the inner callback to `org_b` and deterministically restores `org_a` on return or throw.
-- Verified with zero context bleed across 1,000-way `Promise.all` isolation tests and 300-way interleaved HTTP concurrency load tests on Express, Fastify (including 50-way randomized async `resolveTenant` delays), and Hono.
-- Median `AsyncLocalStorage` lookup overhead: `5 ns` (`p95: 66 ns`, `p99: 69 ns` on Node `v18.20.4`).
+- **Re-entry lock:** calling `withTenant('org_b', ...)` inside `withTenant('org_a', ...)` throws `ScopeReentryError`. Repeating the same tenant is allowed and keeps the outer actor and roles. `unsafeSwitchTenant()` is the only way to change tenant, and it requires a reason and an actor like `unsafeBypass()`.
+- **Lazy queries:** a Prisma or Drizzle query returned from `withTenant()` without `await` still runs inside that scope.
+- **`enterScope()`** binds the rest of the current async execution and is meant for one-off scripts. HTTP adapters never use it.
+- Every HTTP adapter wraps the request in `AsyncLocalStorage.run()`. Tests send 100 requests for 10 tenants with randomized timers and microtasks through each adapter, plus 300-way load tests and 1,000-way `Promise.all` tests, with no context bleed.
+- Median `AsyncLocalStorage` lookup: `10 ns` (Node `v22.23.4`).

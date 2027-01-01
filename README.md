@@ -1,154 +1,138 @@
 # scopemw
 
-[![CI](https://github.com/brighteyekid/scopemw/actions/workflows/ci.yml/badge.svg)](https://github.com/brighteyekid/scopemw/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/scopemw)](https://www.npmjs.com/package/scopemw) [![license](https://img.shields.io/npm/l/scopemw)](./LICENSE) · **[Live Docs & Attack Simulator](https://scopemw.vercel.app)**
+[![CI](https://github.com/brighteyekid/scopemw/actions/workflows/ci.yml/badge.svg)](https://github.com/brighteyekid/scopemw/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/scopemw)](https://www.npmjs.com/package/scopemw) [![license](https://img.shields.io/npm/l/scopemw)](https://github.com/brighteyekid/scopemw/blob/main/LICENSE)
 
-**Zero-dependency runtime multi-tenant isolation & BOLA/IDOR guard for Prisma, Drizzle ORM, Express, Fastify, Hono, and Next.js.**
+**Tenant isolation for Prisma and Drizzle that fails closed.** Set the tenant once per request; every query after that is filtered, checked or rejected before it reaches the database. Adapters for Express, Fastify, Hono and Next.js. No runtime dependencies.
 
-`0 runtime deps` · `< 25 KB packed` · `12/12 BOLA vectors blocked` · `111/111 tests (19 suites)` · `671 ns AST guard`
+[![scopemw: stop multi-tenant leaks before the query runs](https://scopemw.vercel.app/og-card.png)](https://scopemw.vercel.app)
 
-[![scopemw — Stop multi-tenant leaks before the query runs](https://scopemw.vercel.app/og-card.png)](https://scopemw.vercel.app)
-
-## Why Manual `where: { tenantId }` & Naive Middleware Leak
-
-Remembering `where: { tenantId }` or writing a 10-line Prisma `$extends` snippet blocks only **3/12** cross-tenant attack vectors:
-
-```ts
-// Vulnerable: OR precedence bypasses top-level tenant filters and leaks Tenant B rows
-await db.invoice.findMany({
-  where: { OR: [{ isPublic: true }, { id: "inv_victim_901" }] },
-});
-
-// With scopemw: wrapped in strict AND + spoof-checked before SQL execution
-// where: { AND: [{ OR: [...] }, { tenantId: "org_attacker" }] }
-```
-
-`scopemw` binds every request to an immutable `AsyncLocalStorage` tenant context, inspects query ASTs & write payloads fail-closed, and stops `OR`/`NOT` smuggling, nested `connect()` attaches, relation filter oracles (`is`/`some`), raw SQL escapes, and unscoped Drizzle joins.
-
-[![scopemw interactive attack simulator](https://scopemw.vercel.app/preview-simulator.png)](https://scopemw.vercel.app/#simulator)
-
-## Install
+## Five-minute quickstart
 
 ```bash
 npm install scopemw
 ```
 
-Node `>= 18.18.0` · Dual ESM + CJS + `.d.ts` across 8 exports (`/prisma`, `/drizzle`, `/http`, `/express`, `/fastify`, `/hono`, `/next`).
+Needs Node 18.18 or newer, with Prisma 5.5 to 7, or Drizzle 0.31 or newer.
 
-## 30-Second Quickstart (Prisma + Express)
+**1. Wrap your client.** List the models that carry a `tenantId` column.
 
 ```ts
-import { expressScopeMiddleware, scopePrisma } from 'scopemw';
+// db.ts
+import { PrismaClient } from '@prisma/client';
+import { scopePrisma } from 'scopemw/prisma';
 
-export const db = scopePrisma(prisma, {
-  scopedModels: ['Invoice', 'Customer', 'Document'],
-  relationMap: { invoices: 'Invoice', customer: { model: 'Customer', kind: 'one' } },
-  mode: 'enforce',
+export const db = scopePrisma(new PrismaClient(), {
+  scopedModels: ['Invoice', 'Customer'],
 });
+```
 
+```ts
+// or, with Drizzle: list the tables that have no tenant column
+import { createScopedDrizzle } from 'scopemw/drizzle';
+
+export const db = createScopedDrizzle(drizzle(pool), { excludeModels: ['plans'] });
+```
+
+**2. Set the tenant from your verified session.** Never read it from a header the client controls.
+
+```ts
+import express from 'express';
+import { expressScopeMiddleware } from 'scopemw/express';
+
+const app = express();
+app.use(authenticate); // your auth: sets req.auth from a session or JWT
 app.use(expressScopeMiddleware({ resolveTenant: (req) => req.auth?.orgId }));
-const invoices = await db.invoice.findMany({ where: { status: 'OPEN' } });
 ```
 
-<details>
-<summary>Full defense-in-depth config (RBAC, actor isolation, strict FKs &amp; bypass lock)</summary>
+**3. Write queries as usual.**
 
 ```ts
-import { createPolicyEvaluator, scopePrisma } from 'scopemw';
-
-export const db = scopePrisma(prisma, {
-  scopedModels: ['Invoice', 'Customer', 'PrivateNote', 'Billing'],
-  relationMap: { invoices: 'Invoice', customer: { model: 'Customer', kind: 'one' } },
-  foreignKeyMap: { customerId: { model: 'Customer', mode: 'verify' } },
-  strictForeignKeys: true,
-  allowedScalarIdFields: ['stripePriceId'],
-  actorField: 'userId',
-  actorScopedModels: ['PrivateNote'],
-  actorBypassRoles: ['admin'],
-  authorize: createPolicyEvaluator({
-    rolePermissions: { viewer: ['findMany', 'findFirst', 'select'], editor: ['create', 'update'], admin: ['*'] },
-    roleInherits: { admin: ['editor'], editor: ['viewer'] },
-    modelRoles: { Billing: ['admin', 'finance'] },
-  }),
-  allowBypass: false,
-  mode: 'enforce',
+app.get('/invoices/:id', async (req, res) => {
+  // Another tenant's id returns null. Without a tenant this throws.
+  const invoice = await db.invoice.findUnique({ where: { id: req.params.id } });
+  invoice ? res.json(invoice) : res.sendStatus(404);
 });
 ```
 
-</details>
-
-## Head-to-Head Security Matrix (`npm run bench:compare`)
-
-| # | Cross-Tenant Vector | Unprotected | Naive `$extends` | `scopemw` (enforce) | `scopemw` (shadow) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | Missing `where` on `findMany()` | LEAKED | BLOCKED | BLOCKED | LEAKED |
-| 2 | `OR` clause smuggling (`isPublic: true`) | LEAKED | BLOCKED | BLOCKED | LEAKED |
-| 3 | Explicit spoof (`tenantId: "org_victim"`) | LEAKED | LEAKED | BLOCKED | LOGGED |
-| 4 | `NOT` bypass (`NOT: { tenantId: "org_a" }`) | LEAKED | LEAKED | BLOCKED | LOGGED |
-| 5 | Nested to-many `include: { invoices: true }` | LEAKED | LEAKED | BLOCKED | LEAKED |
-| 6 | `findUnique` IDOR + `select` omitting `tenantId` | LEAKED | CRASHED | BLOCKED | LOGGED |
-| 7 | Cross-tenant `update` / `delete` IDOR | LEAKED | BLOCKED | BLOCKED | LEAKED |
-| 8 | Atomic `{ set }` tenant reassignment | LEAKED | LEAKED | BLOCKED | LOGGED |
-| 9 | Cross-tenant `create` data spoofing | LEAKED | LEAKED | BLOCKED | LOGGED |
-| 10 | Missing `AsyncLocalStorage` context | LEAKED | LEAKED | BLOCKED | LOGGED |
-| 11 | Raw SQL smuggling (`$queryRawUnsafe`) | LEAKED | LEAKED | BLOCKED | LOGGED |
-| 12 | Nested to-one `select` omitting `tenantId` | LEAKED | LEAKED | BLOCKED | LOGGED |
-| **Total** | **Blocked / 12** | **0/12** | **3/12** | **12/12** | **Telemetry** |
-
-## Drizzle ORM & PostgreSQL Row-Level Security (RLS)
-
-Auto-resolves `{ eq, and }` in Node (`createScopedDrizzle`) or Edge/ESM (`createScopedDrizzleAsync`). Scopes `select`, joins (`inner`/`left`/`right`/`full`/`cross` + `modelModes`/`authorize`), `db.query.*`, `update`, `delete`, `onConflictDoUpdate`, `.prepare()`, and `transaction()`.
+**4. Give background jobs a tenant too.**
 
 ```ts
-import { eq, sql } from 'drizzle-orm';
-import { createScopedDrizzle, withDrizzleRls, withTenant } from 'scopemw/drizzle';
+import { withTenant } from 'scopemw';
 
-const db = createScopedDrizzle(drizzleClient);
-
-await withTenant('org_acme', async () => {
-  const rows = await db.select().from(invoicesTable);
-  await db.update(invoicesTable).set({ amount: 600 }).where(eq(invoicesTable.id, 'inv_1'));
-  await withDrizzleRls(db, async (tx) => tx.select().from(invoicesTable), { sqlTag: sql });
-  return rows;
-});
+await withTenant(job.orgId, () => db.invoice.updateMany({ data: { status: 'SENT' } }));
 ```
 
-For Prisma PostgreSQL RLS, `withPrismaRls(db, async (tx) => tx.invoice.findMany())` binds `SELECT set_config(..., true)` to the transaction without self-blocking or firing `onBypass` (even with `allowBypass: false`).
+A complete app you can run is in [`examples/hono-drizzle`](https://github.com/brighteyekid/scopemw/tree/main/examples/hono-drizzle). CI installs the packed tarball into it and attacks it over HTTP.
 
-## 3-Day Zero-Downtime Rollout
+## What it stops
 
-1. **Day 1 (`shadow`):** Deploy `mode: 'shadow'` with `onViolation(ev)` for stack traces without breaking legacy routes.
-2. **Day 2 (`enforceOperations` + `modelModes`):** Lock destructive ops (`enforceOperations: ['delete', 'deleteMany', 'updateMany']`), enforce critical tables, and gate admin jobs via `unsafeBypass({ reason, actor }, fn)`.
-3. **Day 3 (`enforce`):** Flip global `mode: 'enforce'`.
+`npm run bench:compare` runs twelve attacks against a real Prisma Client and SQLite database. "Naive" is the usual snippet that merges `tenantId` into `where`.
 
-## Framework Adapters (Express, Fastify, Hono, Next.js)
+| # | Attack | Plain Prisma | Naive `$extends` | `scopemw` |
+| ---: | :--- | :--- | :--- | :--- |
+| 1 | Missing `where` on `findMany()` | LEAKED | BLOCKED | BLOCKED |
+| 2 | `OR` clause smuggling | LEAKED | BLOCKED | BLOCKED |
+| 3 | Explicit spoof (`tenantId: "victim"`) | LEAKED | BLOCKED | BLOCKED |
+| 4 | `NOT: { tenantId: "attacker" }` | LEAKED | BLOCKED | BLOCKED |
+| 5 | Nested to-many `include` | LEAKED | LEAKED | BLOCKED |
+| 6 | `findUnique` by a foreign ID | LEAKED | BLOCKED | BLOCKED |
+| 7 | `update` by a foreign ID | LEAKED | BLOCKED | BLOCKED |
+| 8 | Tenant reassignment (`{ set }`) | LEAKED | LEAKED | BLOCKED |
+| 9 | `create` with a foreign `tenantId` | LEAKED | LEAKED | BLOCKED |
+| 10 | No tenant context (background job) | LEAKED | LEAKED | BLOCKED |
+| 11 | Raw SQL (`$queryRawUnsafe`) | LEAKED | LEAKED | BLOCKED |
+| 12 | Nested to-one without `tenantId` (corrupt FK) | LEAKED | LEAKED | BLOCKED |
+| | **Blocked** | **0/12** | **6/12** | **12/12** |
 
-- **Express:** `expressScopeMiddleware({ resolveTenant })` (`scopemw/express`)
-- **Fastify:** `fastifyScopeHook({ resolveTenant })` (`scopemw/fastify`)
-- **Hono:** `honoScopeMiddleware({ resolveTenant })` (`scopemw/hono`)
-- **Next.js Server Actions:** `withTenantAction(resolveTenant, actionFn)` (`scopemw/next`)
-- **Cache / post-query guard:** `assertOwnership(rows, 'tenantId', tenantId)`
+The test suite goes further: getters and proxies, filter and cursor oracles, nested writes at any depth, `_count`, fluent calls, and for Drizzle joins, CTEs, unions, subqueries, `db.query`, prepared statements and raw SQL fragments.
 
-## Security Scope & Trust Boundaries
+## PostgreSQL row-level security
 
-1. **Intra-tenant authorization:** `actorField` / `actorScopedModels` / `actorBypassRoles`, `createPolicyEvaluator()` (`rolePermissions`, `roleInherits`, `modelRoles`), and sync/async `authorize()` (`PolicyDeniedError`, `403`) connect to OPA/SpiceDB/OpenFGA without bundling an external engine.
-2. **Raw foreign-key scalars:** Use `foreignKeyMap` (`verify` or `reject`) or `strictForeignKeys: true` (`allowedScalarIdFields`) alongside composite FKs or PostgreSQL RLS.
-3. **Graduated `shadow` mode:** Observe-only until paired with `enforceOperations` and `modelModes`.
-4. **Drizzle operators:** Auto-resolved in Node; use `createScopedDrizzleAsync()` in Edge/ESM or pass `{ drizzleOperators: false }` for fail-closed mode.
-5. **Governed `unsafeBypass()`:** Requires `actor` + `>= 5`-char `reason`, emits SIEM hooks, and can be disabled (`allowBypass: false`) or locked to `allowedBypassActors`.
+Add RLS as a second layer that holds even if application code is wrong. The tenant is a bound parameter of `set_config(..., true)` inside a transaction, so nothing stays on a pooled connection.
 
-## Verification & Benchmarks
+```ts
+import { withPrismaRls } from 'scopemw/prisma';
+import { withDrizzleRls } from 'scopemw/drizzle';
 
-Measured on Linux (`Node v18.20.4`, 10k warmup / 100k measured):
-
-```bash
-npm audit --audit-level=high # 0 vulnerabilities
-npm run prepublishOnly       # typecheck + build + 111 tests + bench + smoke-pack
-npm run bench:compare        # 12/12 security matrix + hot-path latency
-npx tsx examples/demo.ts     # live terminal BOLA/IDOR demo
+await withTenant('org_acme', () => withPrismaRls(prisma, (tx) => tx.invoice.findMany()));
+await withTenant('org_acme', () => withDrizzleRls(db, (tx) => tx.select().from(invoices)));
 ```
 
-![scopemw live terminal attack demo](https://scopemw.vercel.app/preview-terminal.png)
+```sql
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.current_tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+```
 
-## Docs & Security
+Connect as a role that is neither superuser nor `BYPASSRLS`. Those roles ignore every policy.
 
-- **[Interactive Attack Simulator & Docs](https://scopemw.vercel.app)** · **[Technical Manual](./DOCUMENT.md)** · **[Security Policy](./SECURITY.md)** · **[MIT License](./LICENSE)**
+## Rolling out on an existing app
+
+1. Start with `mode: 'shadow'` and an `onViolation` callback. Queries are not changed. Spoofs, raw SQL, missing context and foreign rows that come back are reported.
+2. Enforce the dangerous parts first: `enforceOperations: ['delete', 'deleteMany', 'updateMany']` and `modelModes: { Invoice: 'enforce' }`.
+3. Switch to `mode: 'enforce'`.
+
+Admin work goes through `unsafeBypass({ reason, actor }, fn)`, which is audited and can be turned off per client with `allowBypass: false`. Moving to another tenant inside a request needs `unsafeSwitchTenant({ reason, actor }, tenantId, fn)`; a plain nested `withTenant` for a different tenant throws.
+
+## Know the limits
+
+- **Raw foreign keys are not checked by default.** `create({ data: { customerId: 'id-from-another-tenant' } })` is accepted unless you set `foreignKeyMap` or `strictForeignKeys`. Reads through such a key are still blocked. Composite foreign keys on `(id, tenantId)` fix this in the database, and also stop a nested `set` from detaching a foreign row that was attached this way.
+- **Some Prisma calls are rejected because they cannot be made safe:** nested `upsert` on a to-one relation to a scoped model, and creating or connecting rows from the tenant side (`tenant.update({ data: { projects: ... } })`).
+- **Prisma 7 no longer exposes foreign keys or relation kinds,** so spell out `_count: { select }`, declare to-one relations in `relationMap` and, if `tenantId` is itself a relation, set `tenantRelation`. Prisma 8 is not supported.
+- **Drizzle `sql` fragments** are checked for subqueries, comments and unbalanced text. That catches mistakes. It is not a sandbox for SQL written by an attacker.
+- **Shadow mode** can only report a foreign row if the query returned its tenant column.
+
+## Cost
+
+About 4 to 5 µs per query for the full Prisma guard (median, Node 22), against hundreds of microseconds for a typical database round trip. The packed size is about 30 KB. Measure it yourself with `npm run bench`.
+
+## Documentation
+
+- [Documentation site and attack simulator](https://scopemw.vercel.app)
+- [Technical manual](https://github.com/brighteyekid/scopemw/blob/main/DOCUMENT.md): all options, errors, RBAC and per-user scoping
+- [Changelog](https://github.com/brighteyekid/scopemw/blob/main/CHANGELOG.md)
+- [Security policy](https://github.com/brighteyekid/scopemw/blob/main/SECURITY.md): please report bypasses privately
+
+MIT

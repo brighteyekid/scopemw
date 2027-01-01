@@ -6,9 +6,9 @@
 
 | Import Path | Primary Exports |
 | :--- | :--- |
-| `scopemw` | All public context, guard, error, Prisma, Drizzle, and HTTP exports (`0` internal RLS helpers leaked) |
-| `scopemw/prisma` | `scopePrisma`, `createPrismaScopeExtension`, `withPrismaRls`, `withTenant`, `withScope`, `unsafeBypass`, `getScopeContext`, `requireTenantId` |
-| `scopemw/drizzle` | `createScopedDrizzle`, `createScopedDrizzleAsync`, `withDrizzleRls`, `withTenant`, `withScope`, `unsafeBypass`, `getScopeContext`, `requireTenantId` |
+| `scopemw` | All public context, guard, error, Prisma, Drizzle, and HTTP exports (internal helpers are not exported) |
+| `scopemw/prisma` | `scopePrisma`, `createPrismaScopeExtension`, `withPrismaRls`, `withTenant`, `withScope`, `unsafeBypass`, `unsafeSwitchTenant`, `getScopeContext`, `requireTenantId` |
+| `scopemw/drizzle` | `createScopedDrizzle`, `createScopedDrizzleAsync`, `withDrizzleRls`, `withTenant`, `withScope`, `unsafeBypass`, `unsafeSwitchTenant`, `getScopeContext`, `requireTenantId` |
 | `scopemw/http` | `expressScopeMiddleware`, `fastifyScopeHook`, `honoScopeMiddleware`, `withTenantAction` + context helpers |
 | `scopemw/express` | `expressScopeMiddleware` |
 | `scopemw/fastify` | `fastifyScopeHook` |
@@ -25,8 +25,9 @@
 | `actorScopedModels` | `string[] \| Set` | `undefined` | Restricts `actorField` enforcement to listed models |
 | `actorBypassRoles` | `string[] \| Set` | `undefined` | Roles allowed to bypass `actorField` scoping |
 | `authorize` | `(req) => boolean \| Promise<boolean>` | `undefined` | Policy hook (`createPolicyEvaluator` or custom) |
-| `scopedModels` / `excludeModels` | `string[] \| Set` | all models | Case-insensitive allowlist/denylist (conflicts throw) |
-| `relationMap` | `Record<string, RelationTarget>` | `{}` | Maps relation keys to target models (`kind: 'one' \| 'many'`) |
+| `scopedModels` / `excludeModels` | `string[] \| Set` | all models | Case-insensitive allowlist/denylist (conflicts throw). A Drizzle table that has the tenant column is scoped even if `scopedModels` omits it |
+| `relationMap` | `Record<string, RelationTarget>` | from the Prisma schema | Relations to add when they cannot be detected (`kind: 'one' \| 'many'`) |
+| `tenantRelation` | `string \| false` | detected on Prisma 5/6 | Relation field backed by `tenantField`, e.g. `organization` for `orgId` |
 | `foreignKeyMap` | `Record<string, ForeignKeyRule>` | `{}` | Raw FK verification (`mode: 'verify' \| 'reject'`, `targetField`) |
 | `strictForeignKeys` | `boolean` | `false` | Fail closed on undeclared `*Id` / `*_id` write scalars |
 | `allowedScalarIdFields` | `string[] \| Set` | `undefined` | Allowlist for non-tenant `*Id` / `*_id` fields under strict mode |
@@ -46,20 +47,23 @@
 | :--- | :--- | :---: | :--- |
 | `MissingScopeContextError` | `MISSING_CONTEXT` | `500` | Query executed without tenant/secondary/actor context or invalid context fields (HTTP adapters return `401` on missing `resolveTenant`) |
 | `CrossTenantSpoofError` | `CROSS_TENANT_SPOOF` | `403` | Spoofed tenant/actor filter, forbidden operator, depth overflow, or raw FK violation |
+| `ScopeReentryError` | `SCOPE_REENTRY` | `500` | A nested scope tried to change the active tenant without `unsafeSwitchTenant()` |
 | `PolicyDeniedError` | `POLICY_DENIED` | `403` | `authorize` / `createPolicyEvaluator` returned `false` |
 | `RawQueryBlockedError` | `RAW_QUERY_BLOCKED` | `403` | Raw SQL execution or Drizzle mutation without SQL operators |
 | `OwnershipMismatchError` | `OWNERSHIP_MISMATCH` | `403` | Post-query or cache row belongs to another tenant or omits `tenantField` |
 | `BypassAuditError` | `BYPASS_AUDIT_INVALID` | `500` | Invalid `unsafeBypass()` reason/actor, `allowBypass: false`, or disallowed actor |
 
-## Verified R8 Release Telemetry
+## Measurements
 
-Measured on Node `v18.20.4` (10,000 warmup / 100,000 measured):
+Measured on Node `v22.23.4`, Linux x64 (10,000 warmup / 100,000 measured):
 
-- **Tests:** `111 / 111 PASS` (`19` suites, `0` failures)
-- **Packed Tarball:** `25,366 bytes` (`24.8 KB`, budget `<= 25,600 B`), `dependencies: {}`
-- **Security Matrix (`npm run bench:compare`):** `12 / 12` vectors blocked (`0/12` unprotected, `3/12` naive `$extends`)
+- **Tests:** `282 / 282 PASS` (`28` suites) on Node 22 with PostgreSQL 16, including a 500-case seeded fuzzer
+- **Packed tarball:** `29,912 bytes` (`29.2 KB`, limit `32,768 B`), no runtime dependencies
+- **Attack matrix (`npm run bench:compare`, real Prisma + SQLite):** `12 / 12` blocked (`0/12` plain Prisma, `6/12` naive `$extends`)
 - **Microbenchmarks (`npm run bench`):**
-  - `AsyncLocalStorage` lookup: `5 ns` median (`p95: 66 ns`, `p99: 69 ns`)
-  - `spoof-inspect + wrapWhereStrict` (4-key `OR`): `671 ns` median (`p95: 870 ns`, `p99: 1,798 ns`)
-  - Prisma `$extends` hook pass-through: `2,555 ns` median (`p95: 3,744 ns`, `p99: 5,684 ns`)
-- **Security Audit:** `npm audit --audit-level=high` -> `0` vulnerabilities
+  - `AsyncLocalStorage` lookup: `10 ns` median (`p95: 15 ns`, `p99: 73 ns`)
+  - `spoof-inspect + wrapWhereStrict` (4-key `OR`): `720 ns` median (`p95: 971 ns`, `p99: 2,611 ns`)
+  - Full Prisma hook: `3,981 ns` median (`p95: 6,224 ns`, `p99: 9,050 ns`)
+- **`npm audit --audit-level=high`:** `0` vulnerabilities
+
+The full hook was about 2.5 µs in 0.1.0. Most of the difference is the one-time copy of the query arguments.

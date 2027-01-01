@@ -27,6 +27,9 @@ function compactDts(dir) {
 compactDts(path.resolve('dist/esm'));
 compactDts(path.resolve('dist/cjs'));
 
+// CommonJS consumers under node16/nodenext need declarations inside a "type": "commonjs" scope
+fs.cpSync('dist/esm', 'dist/cjs', { recursive: true });
+
 // 2. Build single canonical CJS bundle (eliminates dual-package AsyncLocalStorage hazard + cuts tarball ~45%)
 buildSync({
   entryPoints: ['src/index.ts'],
@@ -60,6 +63,7 @@ const adapters = {
     'getScopeContext',
     'requireTenantId',
     'unsafeBypass',
+    'unsafeSwitchTenant',
     'withScope',
     'withTenant',
   ],
@@ -70,6 +74,7 @@ const adapters = {
     'getScopeContext',
     'requireTenantId',
     'unsafeBypass',
+    'unsafeSwitchTenant',
     'withScope',
     'withTenant',
   ],
@@ -81,6 +86,7 @@ const adapters = {
     'getScopeContext',
     'requireTenantId',
     'unsafeBypass',
+    'unsafeSwitchTenant',
     'withScope',
     'withTenant',
   ],

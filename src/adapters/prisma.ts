@@ -1,16 +1,15 @@
 import {
   getScopeContext,
-  isInsideRlsTransaction,
   isInternalRlsBypass,
   requireTenantId,
   unsafeBypass,
+  unsafeSwitchTenant,
   withInternalRlsBypass,
-  withRlsTransactionScope,
   withScope,
   withTenant,
 } from '../context.js';
 
-export { getScopeContext, requireTenantId, unsafeBypass, withScope, withTenant };
+export { getScopeContext, requireTenantId, unsafeBypass, unsafeSwitchTenant, withScope, withTenant };
 import {
   CrossTenantSpoofError,
   MissingScopeContextError,
@@ -21,26 +20,31 @@ import {
   assertBypassAllowed,
   assertOwnership,
   buildTenantPredicate,
+  collectCursors,
   collectForeignKeyRefs,
+  collectSchemaForeignKeys,
   findUndeclaredScalarFkFields,
   guardMutationData,
   guardNestedRelations,
   guardNestedRelationWritesOnly,
   guardRelationFiltersInWhere,
   guardWriteData,
-  hasScopedToOneSelection,
   inspectWhereForSpoofing,
   isActorScoped,
   isModelScoped,
   isPlainObject,
-  PG_SETTING_NAME_RE,
+  materialize,
+  relationsToLookUp,
   resolveEffectiveMode,
+  resolveRlsSettings,
   resolveScopeConfig,
   stripInjectedPaths,
   wrapWhereStrict,
   wrapWhereUniqueStrict,
   type NestedToOneTracker,
+  type SchemaForeignKey,
 } from '../guard.js';
+import { readPrismaSchema } from '../schema.js';
 import type {
   BypassMeta,
   PrismaLikeClient,
@@ -59,10 +63,9 @@ const READ_OPERATIONS = new Set([
   'aggregate',
   'groupBy',
 ]);
-
-const UNIQUE_OPERATIONS = new Set(['findUnique', 'findUniqueOrThrow']);
+const LOOKUP_OPERATIONS = new Set(['findUnique', 'findUniqueOrThrow']);
 const CREATE_OPERATIONS = new Set(['create', 'createMany', 'createManyAndReturn']);
-const SINGLE_UNIQUE_MUTATIONS = new Set(['update', 'delete']);
+const UNIQUE_MUTATIONS = new Set(['update', 'delete', 'upsert']);
 const MANY_MUTATIONS = new Set(['updateMany', 'updateManyAndReturn', 'deleteMany']);
 
 const RAW_OPERATIONS = new Set([
@@ -72,6 +75,8 @@ const RAW_OPERATIONS = new Set([
   '$executeRaw',
   '$executeRawUnsafe',
   '$runCommandRaw',
+  'findRaw',
+  'aggregateRaw',
 ]);
 
 function lowerFirst(str: string): string {
@@ -91,25 +96,48 @@ function emitViolation(
   return full;
 }
 
-function stripInjectedFields(result: unknown, injectedFields: readonly string[]): unknown {
-  if (injectedFields.length === 0 || !isPlainObject(result)) {
-    return result;
-  }
-  const cleaned = { ...result };
-  for (let i = 0; i < injectedFields.length; i++) {
-    delete cleaned[injectedFields[i]!];
-  }
-  return cleaned;
-}
-
 function createTracker(): NestedToOneTracker {
   return { requiredPaths: [], injectedFieldPaths: [] };
 }
 
+type Delegate = Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
+
+interface ScopePass {
+  readonly config: ResolvedScopeConfig;
+  readonly id: string;
+  readonly secondaryId: string | undefined;
+  /** Whether the operation's own model is scoped by this pass, or only its relations. */
+  readonly root: boolean;
+}
+
+function findDelegate(client: PrismaLikeClient | undefined, model: string): Delegate | undefined {
+  if (!client) return undefined;
+  const lower = model.toLowerCase();
+  const key =
+    [lowerFirst(model), model].find((k) => k in client) ??
+    Object.keys(client).find((k) => k.toLowerCase() === lower);
+  return key ? (client[key] as Delegate | undefined) : undefined;
+}
+
 /**
- * Creates a Prisma v5/v6/v7 `$extends` query extension enforcing multi-tenant isolation.
- * Note: Omitting the optional 2nd `client` argument causes `uniqueStrategy: 'downgrade'` to
- * fall back to `wrapWhereUniqueStrict`; prefer `scopePrisma(prisma, config)` or pass `client`.
+ * Verification queries must see the caller's uncommitted rows and RLS settings, so inside an
+ * interactive transaction they run on that transaction rather than on the base client.
+ */
+function clientForQuery(
+  client: PrismaLikeClient | undefined,
+  params: PrismaQueryHookParams
+): PrismaLikeClient | undefined {
+  const tx = params.__internalParams?.transaction;
+  const create = client?._createItxClient;
+  return tx?.kind === 'itx' && typeof create === 'function'
+    ? (create.call(client, tx) as PrismaLikeClient)
+    : client;
+}
+
+/**
+ * Creates a Prisma 5/6/7 `$extends` query extension enforcing multi-tenant isolation.
+ * Prefer `scopePrisma(prisma, config)`: without the 2nd `client` argument the schema is unknown, so
+ * every relation must be declared in `relationMap` and `cursor` and foreign-key checks fail closed.
  */
 export function createPrismaScopeExtension(
   config: ScopeConfig = {},
@@ -121,7 +149,7 @@ export function createPrismaScopeExtension(
     );
   }
 
-  const resolved = resolveScopeConfig(config);
+  const resolved = resolveScopeConfig(config, readPrismaSchema(client));
   const hasModeOverrides = Object.keys(resolved.modelModes).length > 0 || Boolean(resolved.enforceOperations?.size);
   const hasForeignKeys = Object.keys(resolved.foreignKeyMap).length > 0 || resolved.strictForeignKeys;
   const notifiedBypasses = new WeakSet<BypassMeta>();
@@ -132,7 +160,11 @@ export function createPrismaScopeExtension(
     resolved.onBypass(meta);
   };
 
-  const handleRawOperation = async ({ operation, args, query }: PrismaQueryHookParams) => {
+  const handleRawOperation = async ({ model, operation, args, query }: PrismaQueryHookParams) => {
+    // Prisma also routes model operations here after the $allModels hook has guarded them.
+    if (model && !RAW_OPERATIONS.has(operation)) {
+      return query(args);
+    }
     if (isInternalRlsBypass()) {
       return query(args);
     }
@@ -144,7 +176,7 @@ export function createPrismaScopeExtension(
       return query(args);
     }
 
-    if (resolved.blockRawQueries && RAW_OPERATIONS.has(operation)) {
+    if (resolved.blockRawQueries) {
       const rawMode = resolveEffectiveMode(undefined, resolved, operation);
       const rawConfig = rawMode === resolved.mode ? resolved : { ...resolved, mode: rawMode };
       const event = emitViolation(rawConfig, {
@@ -196,10 +228,14 @@ export function createPrismaScopeExtension(
     operation: string,
     payload: unknown,
     tenantId: string,
-    secondaryId: string | undefined
+    secondaryId: string | undefined,
+    verifyClient: PrismaLikeClient | undefined,
+    detected: readonly SchemaForeignKey[]
   ): Promise<void> => {
     if (opConfig.strictForeignKeys) {
-      const undeclared = findUndeclaredScalarFkFields(payload, opConfig, opConfig.maxDepth);
+      const undeclared = findUndeclaredScalarFkFields(payload, opConfig, opConfig.maxDepth).filter(
+        (u) => !detected.some((d) => d.field === u.field && d.target && Object.values(d.target)[0] === u.value)
+      );
       for (let i = 0; i < undeclared.length; i++) {
         const u = undeclared[i]!;
         const event = emitViolation(opConfig, {
@@ -263,18 +299,7 @@ export function createPrismaScopeExtension(
     for (const group of verifyGroups.values()) {
       const targetModel = group.rule.model;
       const targetField = group.rule.targetField;
-      const delegateKey = lowerFirst(targetModel);
-      const lowerTarget = targetModel.toLowerCase();
-      const matchedKey =
-        client && !(delegateKey in client) && !(targetModel in client)
-          ? Object.keys(client).find((k) => k.toLowerCase() === lowerTarget)
-          : undefined;
-      const delegate =
-        (client?.[delegateKey] as Record<string, (a: Record<string, unknown>) => Promise<unknown>> | undefined) ??
-        (client?.[targetModel] as Record<string, (a: Record<string, unknown>) => Promise<unknown>> | undefined) ??
-        (matchedKey
-          ? (client?.[matchedKey] as Record<string, (a: Record<string, unknown>) => Promise<unknown>> | undefined)
-          : undefined);
+      const delegate = findDelegate(verifyClient, targetModel);
 
       if (!delegate || (typeof delegate.count !== 'function' && typeof delegate.findMany !== 'function')) {
         const event = emitViolation(opConfig, {
@@ -342,620 +367,446 @@ export function createPrismaScopeExtension(
     }
   };
 
-  const checkWhereSpoof = (
-    opConfig: ResolvedScopeConfig,
+  const blockWrite = (
+    cfg: ResolvedScopeConfig,
     model: string | undefined,
     operation: string,
-    where: unknown,
-    tenantId: string,
-    secondaryId: string | undefined,
-    actorField?: string,
-    actorId?: string
+    expectedTenantId: string,
+    message: string
   ): void => {
-    const spoof = inspectWhereForSpoofing(
-      where,
-      opConfig.tenantField,
-      tenantId,
-      opConfig.maxDepth,
-      opConfig.secondaryTenantField,
-      secondaryId
-    );
-    if (spoof.spoofed) {
-      const event = emitViolation(opConfig, {
-        code: 'CROSS_TENANT_SPOOF',
-        model,
-        operation,
-        expectedTenantId: tenantId,
-        attemptedTenantId: spoof.attemptedTenantId,
-        message: spoof.reason ?? `Cross-tenant spoof in ${model}.${operation}().`,
-      });
-      if (opConfig.mode === 'enforce') {
-        throw new CrossTenantSpoofError(event.message, {
-          model,
-          operation,
-          expectedTenantId: tenantId,
-          attemptedTenantId: spoof.attemptedTenantId,
-        });
-      }
+    const event = emitViolation(cfg, { code: 'CROSS_TENANT_SPOOF', model, operation, expectedTenantId, message });
+    if (cfg.mode === 'enforce') {
+      throw new CrossTenantSpoofError(event.message, { model, operation, expectedTenantId });
     }
+  };
 
-    if (actorField && actorId) {
-      const actorSpoof = inspectWhereForSpoofing(where, actorField, actorId, opConfig.maxDepth);
-      if (actorSpoof.spoofed) {
-        const event = emitViolation(opConfig, {
-          code: 'CROSS_TENANT_SPOOF',
-          model,
-          operation,
-          expectedTenantId: actorId,
-          attemptedTenantId: actorSpoof.attemptedTenantId,
-          message: actorSpoof.reason ?? `Actor spoof on "${actorField}" in ${model}.${operation}().`,
-        });
-        if (opConfig.mode === 'enforce') {
-          throw new CrossTenantSpoofError(event.message, {
-            model,
-            operation,
-            expectedTenantId: actorId,
-            attemptedTenantId: actorSpoof.attemptedTenantId,
-          });
-        }
+  const ownedBy = (row: Record<string, unknown>, target: string, passes: readonly ScopePass[]): boolean =>
+    passes.every(
+      (p) =>
+        !isModelScoped(target, p.config) ||
+        Object.entries(
+          buildTenantPredicate(p.config.tenantField, p.id, p.config.secondaryTenantField, p.secondaryId)
+        ).every(([field, id]) => row[field] === id)
+    );
+
+  const ownerSelect = (target: string, passes: readonly ScopePass[]): Record<string, true> => {
+    const select: Record<string, true> = {};
+    for (const { config: cfg, secondaryId } of passes) {
+      if (!isModelScoped(target, cfg)) continue;
+      select[cfg.tenantField] = true;
+      if (cfg.secondaryTenantField && secondaryId) select[cfg.secondaryTenantField] = true;
+    }
+    return select;
+  };
+
+  /** Raw foreign keys must point at rows of the active scope: one query per referenced model. */
+  const verifySchemaForeignKeys = async (
+    refs: readonly SchemaForeignKey[],
+    passes: readonly ScopePass[],
+    model: string | undefined,
+    operation: string,
+    verifyClient: PrismaLikeClient | undefined,
+    inBatch: boolean
+  ): Promise<void> => {
+    const { config: cfg, id } = passes[0]!;
+    const groups = new Map<string, SchemaForeignKey[]>();
+    for (const ref of refs) {
+      if (!ref.target) {
+        blockWrite(cfg, model, operation, id, `Foreign key "${ref.field}" is written in a form that cannot be verified; set all its columns to plain values.`);
+        continue;
+      }
+      const key = `${ref.model}\0${Object.keys(ref.target).join()}`;
+      const group = groups.get(key);
+      if (group) group.push(ref);
+      else groups.set(key, [ref]);
+    }
+    for (const group of groups.values()) {
+      const target = group[0]!.model;
+      const fields = Object.keys(group[0]!.target!);
+      const delegate = findDelegate(verifyClient, target);
+      if (typeof delegate?.findMany !== 'function') {
+        blockWrite(cfg, model, operation, id, `Cannot verify foreign key "${group[0]!.field}": model "${target}" is not available on the client.`);
+        continue;
+      }
+      const where =
+        fields.length === 1
+          ? { [fields[0]!]: { in: [...new Set(group.map((r) => r.target![fields[0]!]))] } }
+          : { OR: group.map((r) => r.target) };
+      const select = { ...ownerSelect(target, passes), ...Object.fromEntries(fields.map((f) => [f, true])) };
+      const rows = (await delegate.findMany({ where, select })) as Array<Record<string, unknown>>;
+      const keyOf = (row: Readonly<Record<string, unknown>>): string => fields.map((f) => String(row[f])).join('\0');
+      const owned = new Map(rows.map((row) => [keyOf(row), ownedBy(row, target, passes)]));
+      for (const ref of group) {
+        // Rows created earlier in the same batch are not visible yet; the database checks those keys.
+        if (owned.get(keyOf(ref.target!)) ?? inBatch) continue;
+        blockWrite(cfg, model, operation, id, `Foreign key "${ref.field}" references a "${target}" record outside tenant "${id}".`);
       }
     }
   };
 
-  const handleModelOperation = async ({ model, operation, args, query }: PrismaQueryHookParams) => {
-    if (isInternalRlsBypass() && RAW_OPERATIONS.has(operation)) {
-      return query(args);
+  const verifyReplacedRows = async (
+    data: unknown,
+    where: unknown,
+    passes: readonly ScopePass[],
+    model: string | undefined,
+    operation: string,
+    verifyClient: PrismaLikeClient | undefined
+  ): Promise<void> => {
+    const { config: cfg, id } = passes[0]!;
+    const relations = relationsToLookUp(data, model, cfg);
+    if (relations.length === 0) return;
+    const delegate = model ? findDelegate(verifyClient, model) : undefined;
+    if (typeof delegate?.findUnique !== 'function') {
+      blockWrite(cfg, model, operation, id, `Cannot check the rows behind "${relations[0]!.name}": pass the client via scopePrisma(prisma, config).`);
+      return;
+    }
+    const select = Object.fromEntries(
+      relations.map((rel) => {
+        const owner = ownerSelect(rel.model, passes);
+        const foreign = passes
+          .filter((p) => isModelScoped(rel.model, p.config))
+          .map((p) => ({
+            NOT: buildTenantPredicate(p.config.tenantField, p.id, p.config.secondaryTenantField, p.secondaryId),
+          }));
+        return [rel.name, rel.many ? { where: { OR: foreign }, select: owner, take: 1 } : { select: owner }];
+      })
+    );
+    const row = (await delegate.findUnique({ where: where as Record<string, unknown>, select })) as Record<string, unknown> | null;
+    for (const rel of relations) {
+      const current = row?.[rel.name];
+      const attached = (Array.isArray(current) ? current : [current]) as Array<Record<string, unknown> | null | undefined>;
+      if (attached.every((r) => !r || ownedBy(r, rel.model, passes))) continue;
+      blockWrite(cfg, model, operation, id, `Relation "${rel.name}" holds a "${rel.model}" record outside tenant "${id}" that this write would change.`);
+    }
+  };
+
+  const checkWhereSpoof = (pass: ScopePass, model: string | undefined, operation: string, where: unknown): void => {
+    const { config: cfg, id, secondaryId } = pass;
+    const spoof = inspectWhereForSpoofing(
+      where,
+      cfg.tenantField,
+      id,
+      cfg.maxDepth,
+      cfg.secondaryTenantField,
+      secondaryId
+    );
+    if (!spoof.spoofed) return;
+    const event = emitViolation(cfg, {
+      code: 'CROSS_TENANT_SPOOF',
+      model,
+      operation,
+      expectedTenantId: id,
+      attemptedTenantId: spoof.attemptedTenantId,
+      message: spoof.reason ?? `Cross-tenant spoof in ${model}.${operation}().`,
+    });
+    if (cfg.mode === 'enforce') {
+      throw new CrossTenantSpoofError(event.message, {
+        model,
+        operation,
+        expectedTenantId: id,
+        attemptedTenantId: spoof.attemptedTenantId,
+      });
+    }
+  };
+
+  const scopeWhere = (pass: ScopePass, operation: string, where: unknown): unknown => {
+    const { config: cfg, id, secondaryId } = pass;
+    const lookup = LOOKUP_OPERATIONS.has(operation);
+    if (lookup && cfg.uniqueStrategy === 'post-check') return where;
+    if (lookup && cfg.uniqueStrategy === 'strict') {
+      return {
+        ...(where as Record<string, unknown> | undefined),
+        ...buildTenantPredicate(cfg.tenantField, id, cfg.secondaryTenantField, secondaryId),
+      };
+    }
+    // Prisma 5+ accepts extra filters next to the unique selector, so lookups stay lookups: no
+    // rewrite to findFirst on another client that would escape the caller's transaction.
+    const wrap = lookup || UNIQUE_MUTATIONS.has(operation) ? wrapWhereUniqueStrict : wrapWhereStrict;
+    return wrap(where, cfg.tenantField, id, cfg.secondaryTenantField, secondaryId);
+  };
+
+  /** Applies one identity (tenant, then actor) to already materialized args. */
+  const guardArgs = (
+    args: Record<string, unknown>,
+    pass: ScopePass,
+    model: string | undefined,
+    operation: string,
+    tracker: NestedToOneTracker
+  ): Record<string, unknown> => {
+    const { config: cfg, id, secondaryId, root } = pass;
+    const next = { ...args };
+
+    if (!CREATE_OPERATIONS.has(operation)) {
+      if (args.where !== undefined) {
+        checkWhereSpoof(pass, model, operation, args.where);
+        next.where = guardRelationFiltersInWhere(args.where, cfg, id, secondaryId, 0, model);
+      }
+      if (root && cfg.mode === 'enforce') next.where = scopeWhere(pass, operation, next.where);
+    }
+
+    const writeOpts = {
+      secondaryTenantField: cfg.secondaryTenantField,
+      secondaryTenantId: secondaryId,
+      mode: cfg.mode,
+      model,
+      operation,
+      config: cfg,
+      maxDepth: cfg.maxDepth,
+      lookups: true,
+      onViolation: cfg.onViolation,
+    };
+    for (const key of ['data', 'create', 'update'] as const) {
+      if (args[key] === undefined) continue;
+      const creates = key === 'create' || (key === 'data' && CREATE_OPERATIONS.has(operation));
+      const guard = !root ? guardNestedRelationWritesOnly : creates ? guardWriteData : guardMutationData;
+      next[key] = guard(args[key], cfg.tenantField, id, writeOpts);
+    }
+
+    return guardNestedRelations(next, cfg, id, secondaryId, { model, operation, tracker });
+  };
+
+  /** A cursor on another tenant's row would reveal where that row sorts; treat it as not found. */
+  const verifyCursors = async (
+    args: Record<string, unknown>,
+    pass: ScopePass,
+    model: string | undefined,
+    operation: string,
+    verifyClient: PrismaLikeClient | undefined
+  ): Promise<void> => {
+    const { config: cfg, id, secondaryId } = pass;
+    for (const { model: target, node } of collectCursors(args, cfg, model)) {
+      const delegate = findDelegate(verifyClient, target);
+      if (typeof delegate?.findUnique !== 'function') {
+        const event = emitViolation(cfg, {
+          code: 'CROSS_TENANT_SPOOF',
+          model: target,
+          operation,
+          expectedTenantId: id,
+          message: `Cannot verify the cursor on "${target}": pass the client via scopePrisma(prisma, config).`,
+        });
+        if (cfg.mode === 'enforce') {
+          throw new CrossTenantSpoofError(event.message, { model: target, operation, expectedTenantId: id });
+        }
+        continue;
+      }
+      const owned = await delegate.findUnique({
+        where: wrapWhereUniqueStrict(node.cursor, cfg.tenantField, id, cfg.secondaryTenantField, secondaryId),
+        select: { [cfg.tenantField]: true },
+      });
+      if (owned) continue;
+      const event = emitViolation(cfg, {
+        code: 'CROSS_TENANT_SPOOF',
+        model: target,
+        operation,
+        expectedTenantId: id,
+        message: `Cursor on "${target}" does not point to a row of the active tenant.`,
+      });
+      if (event.mode === 'enforce') {
+        node.where = { AND: [node.where ?? {}, { [cfg.tenantField]: { in: [] } }] };
+      }
+    }
+  };
+
+  const verifyResult = (
+    result: unknown,
+    pass: ScopePass,
+    model: string | undefined,
+    operation: string,
+    tracker: NestedToOneTracker
+  ): void => {
+    const { config: cfg, id, secondaryId, root } = pass;
+    const postCheck =
+      root && LOOKUP_OPERATIONS.has(operation) && cfg.uniqueStrategy === 'post-check';
+    // Shadow mode never changes the query, so foreign rows are reported when they come back.
+    const observe = root && cfg.mode === 'shadow';
+    if (!postCheck && !observe && tracker.requiredPaths.length === 0) return;
+    const rootIsRelation = tracker.requiredPaths.some((path) => path.length === 0);
+    assertOwnership(result, cfg.tenantField, id, {
+      maxDepth: cfg.maxDepth,
+      mode: cfg.mode,
+      model,
+      operation,
+      secondaryTenantField: cfg.secondaryTenantField,
+      secondaryTenantId: secondaryId,
+      requireTenantField: postCheck || rootIsRelation,
+      requiredTenantPaths: tracker.requiredPaths,
+      onViolation: cfg.onViolation,
+    });
+  };
+
+  const handleModelOperation = async (params: PrismaQueryHookParams) => {
+    const { model, operation, query } = params;
+    if (RAW_OPERATIONS.has(operation)) {
+      return handleRawOperation(params);
     }
 
     const ctx = getScopeContext();
-
     if (ctx?.bypass) {
       assertBypassAllowed(ctx.bypass, resolved, operation);
       notifyBypassOnce(ctx.bypass);
-      return query(args);
+      return query(params.args);
     }
 
-    if (RAW_OPERATIONS.has(operation)) {
-      return handleRawOperation({ model, operation, args, query });
-    }
-
-    const safeArgs: Record<string, unknown> = isPlainObject(args) ? args : {};
-    const opConfig = hasModeOverrides
-      ? (() => {
-          const m = resolveEffectiveMode(model, resolved, operation);
-          return m === resolved.mode ? resolved : { ...resolved, mode: m };
-        })()
-      : resolved;
+    const safeArgs = (materialize(params.args) ?? {}) as Record<string, unknown>;
+    const mode = hasModeOverrides ? resolveEffectiveMode(model, resolved, operation) : resolved.mode;
+    const opConfig = mode === resolved.mode ? resolved : { ...resolved, mode };
     const scoped = isModelScoped(model, opConfig);
 
-
-
-
-
-    if (!scoped) {
-      if (!ctx?.tenantId) {
-        return query(safeArgs);
-      }
-
-      if (opConfig.authorize) await runPolicyCheck(opConfig, ctx, model, operation, safeArgs);
-
-      const tenantId = ctx.tenantId;
-      const secondaryId = ctx.secondaryTenantId;
-      let nextArgs: Record<string, unknown> = { ...safeArgs };
-
-      if (safeArgs.where !== undefined) {
-        checkWhereSpoof(opConfig, model, operation, safeArgs.where, tenantId, secondaryId);
-        if (opConfig.mode === 'enforce') {
-          nextArgs.where = guardRelationFiltersInWhere(
-            safeArgs.where,
-            opConfig,
-            tenantId,
-            secondaryId
-          );
-        }
-      }
-
-      const nestedWriteOpts = {
-        secondaryTenantField: opConfig.secondaryTenantField,
-        secondaryTenantId: secondaryId,
-        mode: opConfig.mode,
-        model,
-        operation,
-        config: opConfig,
-        maxDepth: opConfig.maxDepth,
-        onViolation: opConfig.onViolation,
-      };
-      if (safeArgs.data !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.data, tenantId, secondaryId);
-        nextArgs.data = guardNestedRelationWritesOnly(
-          safeArgs.data,
-          opConfig.tenantField,
-          tenantId,
-          nestedWriteOpts
-        );
-      }
-      if (safeArgs.create !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.create, tenantId, secondaryId);
-        nextArgs.create = guardNestedRelationWritesOnly(
-          safeArgs.create,
-          opConfig.tenantField,
-          tenantId,
-          nestedWriteOpts
-        );
-      }
-      if (safeArgs.update !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.update, tenantId, secondaryId);
-        nextArgs.update = guardNestedRelationWritesOnly(
-          safeArgs.update,
-          opConfig.tenantField,
-          tenantId,
-          nestedWriteOpts
-        );
-      }
-
-      if (isPlainObject(nextArgs.include) || isPlainObject(nextArgs.select)) {
-        const tracker = createTracker();
-        nextArgs = guardNestedRelations(
-          nextArgs,
-          opConfig,
-          tenantId,
-          secondaryId,
-          0,
-          new WeakSet(),
-          { model, operation },
-          tracker
-        );
-        const result = await query(nextArgs);
-        if (tracker.requiredPaths.length > 0 || hasScopedToOneSelection(nextArgs, opConfig)) {
-          const verified = assertOwnership(result, opConfig.tenantField, tenantId, {
-            maxDepth: opConfig.maxDepth,
-            mode: opConfig.mode,
-            model,
-            operation,
-            secondaryTenantField: opConfig.secondaryTenantField,
-            secondaryTenantId: secondaryId,
-            requiredTenantPaths: tracker.requiredPaths,
-            onViolation: opConfig.onViolation,
-          });
-          return stripInjectedPaths(verified, tracker.injectedFieldPaths);
-        }
-        return result;
-      }
-
-      return query(nextArgs);
-    }
-
-    // Fail-closed: active tenant context required for every scoped model
-    if (!ctx || ctx.tenantId.length === 0) {
+    const requireIdentity = (present: boolean, message: string): void => {
+      if (present) return;
       const event = emitViolation(opConfig, {
         code: 'MISSING_CONTEXT',
         model,
         operation,
-        message: `Missing tenant context for ${model ?? 'unknown'}.${operation}(). Wrap execution in withTenant().`,
+        expectedTenantId: ctx?.tenantId,
+        message,
       });
       if (opConfig.mode === 'enforce') {
         throw new MissingScopeContextError(event.message, { model, operation });
+      }
+    };
+
+    if (!ctx || ctx.tenantId.length === 0) {
+      if (scoped) {
+        requireIdentity(
+          false,
+          `Missing tenant context for ${model ?? 'unknown'}.${operation}(). Wrap execution in withTenant().`
+        );
+      } else {
+        // Shared models are readable without a tenant, but not as a path into scoped ones.
+        const config = { ...opConfig, missingContext: true };
+        const pass: ScopePass = { config, id: '', secondaryId: undefined, root: false };
+        guardArgs(safeArgs, pass, model, operation, createTracker());
       }
       return query(safeArgs);
     }
 
-    if (opConfig.secondaryTenantField && !ctx.secondaryTenantId) {
-      const event = emitViolation(opConfig, {
-        code: 'MISSING_CONTEXT',
-        model,
-        operation,
-        expectedTenantId: ctx.tenantId,
-        message: `Missing required secondary tenant context "${opConfig.secondaryTenantField}" for ${operation}(). Pass secondaryTenantId via withScope().`,
-      });
-      if (opConfig.mode === 'enforce') {
-        throw new MissingScopeContextError(event.message, { model, operation });
-      }
+    if (scoped && opConfig.secondaryTenantField) {
+      requireIdentity(
+        ctx.secondaryTenantId !== undefined,
+        `Missing required secondary tenant context "${opConfig.secondaryTenantField}" for ${operation}(). Pass secondaryTenantId via withScope().`
+      );
     }
 
     if (opConfig.authorize) await runPolicyCheck(opConfig, ctx, model, operation, safeArgs);
 
-    const actorScoped = isActorScoped(model, opConfig, ctx);
-    const activeActorField = actorScoped ? opConfig.actorField : undefined;
-    if (actorScoped && !ctx.actorId) {
+    const actorScoped = scoped && isActorScoped(model, opConfig, ctx);
+    if (actorScoped) {
+      requireIdentity(
+        ctx.actorId !== undefined,
+        `Missing required actorId for "${opConfig.actorField}" in ${model ?? 'unknown'}.${operation}(). Pass actorId via withScope().`
+      );
+    }
+
+    const known =
+      READ_OPERATIONS.has(operation) ||
+      LOOKUP_OPERATIONS.has(operation) ||
+      CREATE_OPERATIONS.has(operation) ||
+      UNIQUE_MUTATIONS.has(operation) ||
+      MANY_MUTATIONS.has(operation);
+    if (scoped && !known) {
       const event = emitViolation(opConfig, {
-        code: 'MISSING_CONTEXT',
+        code: 'RAW_QUERY_BLOCKED',
         model,
         operation,
         expectedTenantId: ctx.tenantId,
-        message: `Missing required actorId for "${opConfig.actorField}" in ${model ?? 'unknown'}.${operation}(). Pass actorId via withScope().`,
+        message: `Operation ${model}.${operation}() is not supported by scopemw and is blocked on scoped models.`,
       });
       if (opConfig.mode === 'enforce') {
-        throw new MissingScopeContextError(event.message, { model, operation });
+        throw new RawQueryBlockedError(operation, event.message, { model, expectedTenantId: ctx.tenantId });
       }
-    }
-    const actorId = actorScoped ? ctx.actorId : undefined;
-
-    const tenantId = ctx.tenantId;
-    const secondaryId = ctx.secondaryTenantId;
-    const hasSelections = safeArgs.include !== undefined || safeArgs.select !== undefined;
-
-    if (READ_OPERATIONS.has(operation) && !hasSelections) {
-      checkWhereSpoof(opConfig, model, operation, safeArgs.where, tenantId, secondaryId, activeActorField, actorId);
-      if (opConfig.mode !== 'enforce') {
-        return query(safeArgs);
-      }
-      const nextArgs: Record<string, unknown> = { ...safeArgs };
-      const guardedWhere =
-        safeArgs.where !== undefined
-          ? guardRelationFiltersInWhere(safeArgs.where, opConfig, tenantId, secondaryId)
-          : safeArgs.where;
-      const scopedWhere = wrapWhereStrict(
-        guardedWhere,
-        opConfig.tenantField,
-        tenantId,
-        opConfig.secondaryTenantField,
-        secondaryId
-      );
-      nextArgs.where = activeActorField && actorId
-        ? wrapWhereStrict(scopedWhere, activeActorField, actorId)
-        : scopedWhere;
-      return query(nextArgs);
+      return query(safeArgs);
     }
 
-    const writeOpts = {
-      secondaryTenantField: opConfig.secondaryTenantField,
-      secondaryTenantId: secondaryId,
-      mode: opConfig.mode,
-      model,
-      operation,
-      config: opConfig,
-      maxDepth: opConfig.maxDepth,
-      onViolation: opConfig.onViolation,
-    };
-
-    const actorWriteOpts = {
-      mode: opConfig.mode,
-      model,
-      operation,
-      maxDepth: opConfig.maxDepth,
-      onViolation: opConfig.onViolation,
-    };
-
-    const applyActorWhere = (where: unknown, unique: boolean): unknown => {
-      if (!activeActorField || !actorId) return where;
-      return unique
-        ? wrapWhereUniqueStrict(where, activeActorField, actorId)
-        : wrapWhereStrict(where, activeActorField, actorId);
-    };
-
-    const applyActorWrite = (data: unknown, isCreate: boolean): unknown => {
-      if (!activeActorField || !actorId) return data;
-      return isCreate
-        ? guardWriteData(data, activeActorField, actorId, actorWriteOpts)
-        : guardMutationData(data, activeActorField, actorId, actorWriteOpts);
-    };
-
-    const verifyToOneIfNeeded = (
-      result: unknown,
-      finalArgs: Record<string, unknown>,
-      tracker?: NestedToOneTracker
-    ): unknown => {
-      if (
-        tracker &&
-        (tracker.requiredPaths.length > 0 || hasScopedToOneSelection(finalArgs, opConfig))
-      ) {
-        const verified = assertOwnership(result, opConfig.tenantField, tenantId, {
-          maxDepth: opConfig.maxDepth,
-          mode: opConfig.mode,
-          model,
-          operation,
-          secondaryTenantField: opConfig.secondaryTenantField,
-          secondaryTenantId: secondaryId,
-          requiredTenantPaths: tracker.requiredPaths,
-          onViolation: opConfig.onViolation,
-        });
-        return stripInjectedPaths(verified, tracker.injectedFieldPaths);
-      }
-      return result;
-    };
-
-    const prepareWhere = (rawWhere: unknown): unknown => {
-      if (rawWhere === undefined || opConfig.mode !== 'enforce') return rawWhere;
-      return guardRelationFiltersInWhere(rawWhere, opConfig, tenantId, secondaryId);
-    };
-
-    // 1. Standard Read Operations
-    if (READ_OPERATIONS.has(operation)) {
-      checkWhereSpoof(opConfig, model, operation, safeArgs.where, tenantId, secondaryId, activeActorField, actorId);
-
-      let nextArgs: Record<string, unknown> = { ...safeArgs };
-      if (opConfig.mode === 'enforce') {
-        const guardedWhere = prepareWhere(safeArgs.where);
-        const scopedWhere = wrapWhereStrict(
-          guardedWhere,
-          opConfig.tenantField,
-          tenantId,
-          opConfig.secondaryTenantField,
-          secondaryId
-        );
-        nextArgs.where = activeActorField && actorId
-          ? wrapWhereStrict(scopedWhere, activeActorField, actorId)
-          : scopedWhere;
-      }
-
-      if (!hasSelections) {
-        return query(nextArgs);
-      }
-
-      const tracker = createTracker();
-      nextArgs = guardNestedRelations(
-        nextArgs,
-        opConfig,
-        tenantId,
-        secondaryId,
-        0,
-        new WeakSet(),
-        { model, operation },
-        tracker
-      );
-
-      const result = await query(nextArgs);
-      return verifyToOneIfNeeded(result, nextArgs, tracker);
-    }
-
-    // 2. Unique Lookups (findUnique / findUniqueOrThrow)
-    if (UNIQUE_OPERATIONS.has(operation)) {
-      checkWhereSpoof(opConfig, model, operation, safeArgs.where, tenantId, secondaryId, activeActorField, actorId);
-
-      const tracker = hasSelections ? createTracker() : undefined;
-      const nextArgs = hasSelections
-        ? guardNestedRelations(
-            { ...safeArgs },
-            opConfig,
-            tenantId,
-            secondaryId,
-            0,
-            new WeakSet(),
-            { model, operation },
-            tracker
-          )
-        : { ...safeArgs };
-
-      if (opConfig.uniqueStrategy === 'downgrade' && opConfig.mode === 'enforce') {
-        const downgradedOp = operation === 'findUniqueOrThrow' ? 'findFirstOrThrow' : 'findFirst';
-        const delegateKey = model ? lowerFirst(model) : '';
-        const delegate =
-          (client?.[delegateKey] as Record<string, (a: Record<string, unknown>) => Promise<unknown>> | undefined) ??
-          (model
-            ? (client?.[model] as Record<string, (a: Record<string, unknown>) => Promise<unknown>> | undefined)
-            : undefined);
-
-        const guardedWhere = prepareWhere(safeArgs.where);
-        let result: unknown;
-        if (!isInsideRlsTransaction() && delegate && typeof delegate[downgradedOp] === 'function') {
-          nextArgs.where = applyActorWhere(
-            wrapWhereStrict(
-              guardedWhere,
-              opConfig.tenantField,
-              tenantId,
-              opConfig.secondaryTenantField,
-              secondaryId
-            ),
-            false
-          );
-          result = await delegate[downgradedOp]!(nextArgs);
-        } else {
-          nextArgs.where = applyActorWhere(
-            wrapWhereUniqueStrict(
-              guardedWhere,
-              opConfig.tenantField,
-              tenantId,
-              opConfig.secondaryTenantField,
-              secondaryId
-            ),
-            true
-          );
-          result = await query(nextArgs);
-        }
-        return verifyToOneIfNeeded(result, nextArgs, tracker);
-      }
-
-      if (opConfig.uniqueStrategy === 'strict' && opConfig.mode === 'enforce') {
-        const guardedWhere = prepareWhere(safeArgs.where);
-        const existingWhere = isPlainObject(guardedWhere) ? { ...guardedWhere } : {};
-        existingWhere[opConfig.tenantField] = tenantId;
-        if (opConfig.secondaryTenantField && secondaryId) {
-          existingWhere[opConfig.secondaryTenantField] = secondaryId;
-        }
-        if (activeActorField && actorId) {
-          existingWhere[activeActorField] = actorId;
-        }
-        nextArgs.where = existingWhere;
-        const result = await query(nextArgs);
-        return verifyToOneIfNeeded(result, nextArgs, tracker);
-      }
-
-      // 'post-check': ensure tenantField (+ secondaryTenantField + actorField) are selected
-      const injectedFields: string[] = [];
-      if (opConfig.mode === 'enforce' && isPlainObject(nextArgs.select)) {
-        const nextSelect: Record<string, unknown> = { ...nextArgs.select };
-        if (!nextSelect[opConfig.tenantField]) {
-          nextSelect[opConfig.tenantField] = true;
-          injectedFields.push(opConfig.tenantField);
-        }
-        if (opConfig.secondaryTenantField && secondaryId && !nextSelect[opConfig.secondaryTenantField]) {
-          nextSelect[opConfig.secondaryTenantField] = true;
-          injectedFields.push(opConfig.secondaryTenantField);
-        }
-        if (activeActorField && actorId && !nextSelect[activeActorField]) {
-          nextSelect[activeActorField] = true;
-          injectedFields.push(activeActorField);
-        }
-        nextArgs.select = nextSelect;
-      }
-
-      const result = await query(nextArgs);
-      if (result === null || result === undefined) {
-        return result;
-      }
-
-      assertOwnership(result, opConfig.tenantField, tenantId, {
-        maxDepth: opConfig.maxDepth,
-        mode: opConfig.mode,
-        model,
-        operation,
-        secondaryTenantField: opConfig.secondaryTenantField,
-        secondaryTenantId: secondaryId,
-        requireTenantField: true,
-        requiredTenantPaths: tracker?.requiredPaths,
-        onViolation: opConfig.onViolation,
+    const passes: ScopePass[] = [
+      { config: opConfig, id: ctx.tenantId, secondaryId: ctx.secondaryTenantId, root: scoped },
+    ];
+    const actorExempt = ctx.roles?.some((r) => opConfig.actorBypassRoles?.has(r.toLowerCase()));
+    if (opConfig.actorField && !actorExempt && (ctx.actorId || opConfig.actorScopedModels)) {
+      passes.push({
+        config: {
+          ...opConfig,
+          tenantField: opConfig.actorField,
+          secondaryTenantField: undefined,
+          tenantRelation: false,
+          scopedModels: opConfig.actorScopedModels ?? opConfig.scopedModels,
+          actorPass: true,
+          missingContext: !ctx.actorId,
+        },
+        id: ctx.actorId ?? '',
+        secondaryId: undefined,
+        root: actorScoped && ctx.actorId !== undefined,
       });
+    }
 
-      if (activeActorField && actorId) {
-        assertOwnership(result, activeActorField, actorId, {
-          maxDepth: opConfig.maxDepth,
-          mode: opConfig.mode,
+    const verifyClient = clientForQuery(client, params);
+    const payloads = [safeArgs.data, safeArgs.create, safeArgs.update].filter((p) => p !== undefined);
+    const detected = payloads.flatMap((payload) => collectSchemaForeignKeys(payload, model, opConfig));
+    if (hasForeignKeys) {
+      for (const payload of payloads) {
+        await runForeignKeyCheck(
+          opConfig,
+          ctx,
           model,
           operation,
-          requireTenantField: true,
-          onViolation: opConfig.onViolation,
-        });
-      }
-
-      const strippedRoot = stripInjectedFields(result, injectedFields);
-      return tracker ? stripInjectedPaths(strippedRoot, tracker.injectedFieldPaths) : strippedRoot;
-    }
-
-    // 3. Create Operations
-    if (CREATE_OPERATIONS.has(operation)) {
-      let nextArgs: Record<string, unknown> = { ...safeArgs };
-      if (safeArgs.data !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.data, tenantId, secondaryId);
-        nextArgs.data = applyActorWrite(
-          guardWriteData(safeArgs.data, opConfig.tenantField, tenantId, writeOpts),
-          true
+          payload,
+          ctx.tenantId,
+          ctx.secondaryTenantId,
+          verifyClient,
+          detected
         );
       }
-      if (!hasSelections) {
-        return query(nextArgs);
-      }
-      const tracker = createTracker();
-      nextArgs = guardNestedRelations(
-        nextArgs,
-        opConfig,
-        tenantId,
-        secondaryId,
-        0,
-        new WeakSet(),
-        { model, operation },
-        tracker
+    }
+    if (detected.length > 0) {
+      const inBatch = params.__internalParams?.transaction?.kind === 'batch';
+      await verifySchemaForeignKeys(detected, passes, model, operation, verifyClient, inBatch);
+    }
+
+    const trackers = passes.map(createTracker);
+    let nextArgs = safeArgs;
+    const injectedRoot: string[][] = [];
+    passes.forEach((pass, i) => {
+      nextArgs = guardArgs(nextArgs, pass, model, operation, trackers[i]!);
+      if (!pass.root || pass.config.mode !== 'enforce' || pass.config.uniqueStrategy !== 'post-check') return;
+      if (!LOOKUP_OPERATIONS.has(operation)) return;
+      const fields = Object.keys(
+        buildTenantPredicate(pass.config.tenantField, pass.id, pass.config.secondaryTenantField, pass.secondaryId)
       );
-      const result = await query(nextArgs);
-      return verifyToOneIfNeeded(result, nextArgs, tracker);
+      for (const field of fields) {
+        if (isPlainObject(nextArgs.select) && !nextArgs.select[field]) {
+          nextArgs.select = { ...nextArgs.select, [field]: true };
+          injectedRoot.push([field]);
+        }
+        if (isPlainObject(nextArgs.omit) && nextArgs.omit[field]) {
+          nextArgs.omit = { ...nextArgs.omit, [field]: false };
+          injectedRoot.push([field]);
+        }
+      }
+    });
+    if (operation === 'update' || operation === 'upsert') {
+      const data = operation === 'update' ? safeArgs.data : safeArgs.update;
+      await verifyReplacedRows(data, nextArgs.where, passes, model, operation, verifyClient);
     }
+    for (const pass of passes) await verifyCursors(nextArgs, pass, model, operation, verifyClient);
 
-    // 4. Upsert
-    if (operation === 'upsert') {
-      checkWhereSpoof(opConfig, model, operation, safeArgs.where, tenantId, secondaryId, activeActorField, actorId);
-
-      let nextArgs: Record<string, unknown> = { ...safeArgs };
-      if (opConfig.mode === 'enforce') {
-        const guardedWhere = prepareWhere(safeArgs.where);
-        nextArgs.where = applyActorWhere(
-          wrapWhereUniqueStrict(
-            guardedWhere,
-            opConfig.tenantField,
-            tenantId,
-            opConfig.secondaryTenantField,
-            secondaryId
-          ),
-          true
-        );
+    const result = await query(nextArgs);
+    // Fluent calls (`findUnique().customer()`) return the relation itself: re-root recorded paths.
+    const fluent = params.__internalParams?.dataPath?.filter((_, i) => i % 2 === 1) ?? [];
+    if (fluent.length > 0) {
+      const reroot = (paths: string[][]): string[][] =>
+        paths
+          .filter((path) => fluent.every((key, i) => path[i] === key))
+          .map((path) => path.slice(fluent.length));
+      for (const t of trackers) {
+        t.requiredPaths.splice(0, Infinity, ...reroot(t.requiredPaths));
+        t.injectedFieldPaths.splice(0, Infinity, ...reroot(t.injectedFieldPaths));
       }
-      if (safeArgs.create !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.create, tenantId, secondaryId);
-        nextArgs.create = applyActorWrite(
-          guardWriteData(safeArgs.create, opConfig.tenantField, tenantId, writeOpts),
-          true
-        );
-      }
-      if (safeArgs.update !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.update, tenantId, secondaryId);
-        nextArgs.update = applyActorWrite(
-          guardMutationData(safeArgs.update, opConfig.tenantField, tenantId, writeOpts),
-          false
-        );
-      }
-      if (!hasSelections) {
-        return query(nextArgs);
-      }
-      const tracker = createTracker();
-      nextArgs = guardNestedRelations(
-        nextArgs,
-        opConfig,
-        tenantId,
-        secondaryId,
-        0,
-        new WeakSet(),
-        { model, operation },
-        tracker
-      );
-      const result = await query(nextArgs);
-      return verifyToOneIfNeeded(result, nextArgs, tracker);
     }
-
-    // 5. Update / Delete Operations
-    if (SINGLE_UNIQUE_MUTATIONS.has(operation) || MANY_MUTATIONS.has(operation)) {
-      checkWhereSpoof(opConfig, model, operation, safeArgs.where, tenantId, secondaryId, activeActorField, actorId);
-
-      let nextArgs: Record<string, unknown> = { ...safeArgs };
-      if (safeArgs.data !== undefined) {
-        if (hasForeignKeys) await runForeignKeyCheck(opConfig, ctx, model, operation, safeArgs.data, tenantId, secondaryId);
-        nextArgs.data = applyActorWrite(
-          guardMutationData(safeArgs.data, opConfig.tenantField, tenantId, writeOpts),
-          false
-        );
-      }
-
-      if (opConfig.mode === 'enforce') {
-        const guardedWhere = prepareWhere(safeArgs.where);
-        const isUniqueMut = SINGLE_UNIQUE_MUTATIONS.has(operation);
-        nextArgs.where = applyActorWhere(
-          isUniqueMut
-            ? wrapWhereUniqueStrict(
-                guardedWhere,
-                opConfig.tenantField,
-                tenantId,
-                opConfig.secondaryTenantField,
-                secondaryId
-              )
-            : wrapWhereStrict(
-                guardedWhere,
-                opConfig.tenantField,
-                tenantId,
-                opConfig.secondaryTenantField,
-                secondaryId
-              ),
-          isUniqueMut
-        );
-      }
-
-      if (!hasSelections) {
-        return query(nextArgs);
-      }
-
-      const tracker = createTracker();
-      nextArgs = guardNestedRelations(
-        nextArgs,
-        opConfig,
-        tenantId,
-        secondaryId,
-        0,
-        new WeakSet(),
-        { model, operation },
-        tracker
-      );
-
-      const result = await query(nextArgs);
-      return verifyToOneIfNeeded(result, nextArgs, tracker);
-    }
-
-    return query(safeArgs);
+    passes.forEach((pass, i) => verifyResult(result, pass, model, operation, trackers[i]!));
+    return stripInjectedPaths(result, [
+      ...injectedRoot,
+      ...trackers.flatMap((t) => t.injectedFieldPaths),
+    ]);
   };
 
   return {
@@ -986,14 +837,7 @@ export async function withPrismaRls<TClient extends PrismaLikeClient, TResult>(
 ): Promise<TResult> {
   const tenantId = requireTenantId();
   const ctx = getScopeContext();
-  const settingName = options.settingName ?? 'app.current_tenant_id';
-
-  if (!PG_SETTING_NAME_RE.test(settingName)) {
-    throw new Error(`Invalid PostgreSQL RLS setting name: "${settingName}".`);
-  }
-  if (options.secondarySettingName && !PG_SETTING_NAME_RE.test(options.secondarySettingName)) {
-    throw new Error(`Invalid PostgreSQL secondary RLS setting name: "${options.secondarySettingName}".`);
-  }
+  const settings = resolveRlsSettings(options, tenantId, ctx?.secondaryTenantId);
   if (typeof prisma.$transaction !== 'function') {
     throw new MissingScopeContextError('Prisma client does not expose $transaction().');
   }
@@ -1006,15 +850,10 @@ export async function withPrismaRls<TClient extends PrismaLikeClient, TResult>(
       raw: ['SELECT set_config(', ', ', ', true)'],
     });
 
-    await withInternalRlsBypass(() => tx.$executeRaw!(sqlStrings, settingName, tenantId));
-
-    if (options.secondarySettingName && ctx?.secondaryTenantId) {
-      await withInternalRlsBypass(() =>
-        tx.$executeRaw!(sqlStrings, options.secondarySettingName!, ctx.secondaryTenantId!)
-      );
+    for (const [name, value] of settings) {
+      await withInternalRlsBypass(() => tx.$executeRaw!(sqlStrings, name, value));
     }
-
-    return withRlsTransactionScope(() => fn(tx as TClient));
+    return fn(tx as TClient);
   };
 
   if (options.transactionOptions) {

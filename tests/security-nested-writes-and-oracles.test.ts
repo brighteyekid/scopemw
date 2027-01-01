@@ -5,10 +5,10 @@ import {
   createPrismaScopeExtension,
   withTenant,
 } from '../src/index.js';
-import type { PrismaQueryHookParams, ScopeConfig } from '../src/types.js';
+import type { PrismaLikeClient, PrismaQueryHookParams, ScopeConfig } from '../src/types.js';
 
-function createHarness(config: ScopeConfig) {
-  const ext = createPrismaScopeExtension(config);
+function createHarness(config: ScopeConfig, client?: PrismaLikeClient) {
+  const ext = createPrismaScopeExtension(config, client);
   const queryMap = ext.query as {
     $allModels: {
       $allOperations: (params: PrismaQueryHookParams) => Promise<unknown>;
@@ -133,7 +133,9 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
   });
 
   it('Invoice.update with payments.set injects org_attacker into each set target', async () => {
-    const { run } = createHarness(baseConfig);
+    const { run } = createHarness(baseConfig, {
+      invoice: { findUnique: async () => null },
+    } as unknown as PrismaLikeClient);
     const { capturedArgs } = await withTenant('org_attacker', () =>
       run('Invoice', 'update', {
         where: { id: 'inv_a1' },
@@ -151,7 +153,7 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
     });
   });
 
-  it('Invoice.update with payments.disconnect injects org_attacker into object targets while preserving disconnect: true', async () => {
+  it('Invoice.update with payments.disconnect injects org_attacker into every target, including disconnect: true', async () => {
     const { run } = createHarness(baseConfig);
 
     const { capturedArgs: arrArgs } = await withTenant('org_attacker', () =>
@@ -177,7 +179,9 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
         },
       })
     );
-    assert.equal((boolArgs?.data as Record<string, any>).invoice.disconnect, true);
+    assert.deepEqual((boolArgs?.data as Record<string, any>).invoice.disconnect, {
+      tenantId: 'org_attacker',
+    });
   });
 
   it('Unmapped relation nested writes (not listed in relationMap) are still guarded automatically', async () => {
@@ -264,11 +268,14 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
   it('Read-path extras & write-path spoofs: cursor, groupBy, operators, OR, undefined/null, __proto__, lowercase model, createMany, update set', async () => {
     const { run } = createHarness(baseConfig);
 
-    // cursor + findMany still wraps where with active tenantId
-    const { capturedArgs: cursorArgs } = await withTenant('org_attacker', () =>
-      run('Invoice', 'findMany', { cursor: { id: 'inv_VICTIM' }, take: 5 })
+    // A cursor cannot be verified without the client, and would reveal where the victim row sorts
+    await assert.rejects(
+      () =>
+        withTenant('org_attacker', () =>
+          run('Invoice', 'findMany', { cursor: { id: 'inv_VICTIM' }, take: 5 })
+        ),
+      CrossTenantSpoofError
     );
-    assert.deepEqual(cursorArgs?.where, { tenantId: 'org_attacker' });
 
     // groupBy wraps where with active tenantId
     const { capturedArgs: groupByArgs } = await withTenant('org_attacker', () =>

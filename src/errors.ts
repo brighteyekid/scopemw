@@ -80,3 +80,10 @@ export class PolicyDeniedError extends ScopeError {
     super('POLICY_DENIED', message, 403, meta);
   }
 }
+
+/** Code already running inside one tenant tried to enter another tenant. */
+export class ScopeReentryError extends ScopeError {
+  constructor(message: string, meta?: ScopeErrorMetadata) {
+    super('SCOPE_REENTRY', message, 500, meta);
+  }
+}

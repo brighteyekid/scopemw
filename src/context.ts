@@ -1,10 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { BypassAuditError, MissingScopeContextError } from './errors.js';
+import { BypassAuditError, MissingScopeContextError, ScopeReentryError } from './errors.js';
 import type { BypassMeta, BypassOptions, TenantContext } from './types.js';
 
 const scopeStorage = new AsyncLocalStorage<TenantContext>();
 const internalRlsStorage = new AsyncLocalStorage<boolean>();
-const rlsTxStorage = new AsyncLocalStorage<boolean>();
 const MIN_BYPASS_REASON_LENGTH = 5;
 
 let globalBypassAuditor: ((meta: BypassMeta) => void) | undefined;
@@ -16,6 +15,10 @@ function validateTenantId(tenantId: unknown): string {
   const trimmed = tenantId.trim();
   if (trimmed.length === 0) {
     throw new MissingScopeContextError('Invalid tenantId: must not be empty or whitespace.');
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new MissingScopeContextError('Invalid tenantId: must not contain control characters.');
   }
   return trimmed;
 }
@@ -78,7 +81,7 @@ export function clearGlobalBypassAuditor(): void {
 
 /** @internal */
 export function withInternalRlsBypass<T>(fn: () => T): T {
-  return internalRlsStorage.run(true, fn);
+  return internalRlsStorage.run(true, () => settleInScope(fn()));
 }
 
 /** @internal */
@@ -86,29 +89,81 @@ export function isInternalRlsBypass(): boolean {
   return internalRlsStorage.getStore() === true;
 }
 
-/** @internal */
-export function withRlsTransactionScope<T>(fn: () => T): T {
-  return rlsTxStorage.run(true, fn);
+/**
+ * ORM queries are lazy thenables: they only run when awaited, which would be after the scope has
+ * ended. Start them while the scope is still active.
+ */
+function settleInScope<T>(result: T): T {
+  if (
+    result !== null &&
+    typeof result === 'object' &&
+    !(result instanceof Promise) &&
+    typeof (result as { then?: unknown }).then === 'function'
+  ) {
+    return new Promise((resolve, reject) => {
+      (result as unknown as PromiseLike<unknown>).then(resolve, reject);
+    }) as T;
+  }
+  return result;
 }
 
-/** @internal */
-export function isInsideRlsTransaction(): boolean {
-  return rlsTxStorage.getStore() === true;
+function assertNoTenantSwitch(next: TenantContext): void {
+  const current = scopeStorage.getStore();
+  if (!current || current.bypass || current.tenantId.length === 0) return;
+  const switched =
+    current.tenantId !== next.tenantId ||
+    (current.secondaryTenantId !== undefined && current.secondaryTenantId !== next.secondaryTenantId);
+  if (switched) {
+    throw new ScopeReentryError(
+      `Refusing to switch tenant scope from "${current.tenantId}" to "${next.tenantId}" inside a running scope. Use unsafeSwitchTenant() for an audited switch.`,
+      { expectedTenantId: current.tenantId, attemptedTenantId: next.tenantId }
+    );
+  }
 }
 
+/**
+ * Runs `fn` inside a tenant scope. Entering the tenant that is already active keeps the current
+ * context (actor, roles, workspace); entering a different one throws `ScopeReentryError`.
+ */
 export function withTenant<T>(tenantId: string, fn: () => T): T {
   const ctx = buildFrozenContext(tenantId);
-  return scopeStorage.run(ctx, fn);
+  const current = scopeStorage.getStore();
+  if (current && !current.bypass && current.tenantId === ctx.tenantId) {
+    return settleInScope(fn());
+  }
+  assertNoTenantSwitch(ctx);
+  return scopeStorage.run(ctx, () => settleInScope(fn()));
 }
 
 export function withScope<T>(ctx: Omit<TenantContext, 'bypass'>, fn: () => T): T {
   const frozen = buildFrozenContext(ctx);
-  return scopeStorage.run(frozen, fn);
+  assertNoTenantSwitch(frozen);
+  return scopeStorage.run(frozen, () => settleInScope(fn()));
 }
 
+/**
+ * Binds the scope to the rest of the current async execution with `AsyncLocalStorage.enterWith()`.
+ * For scripts and REPLs only: inside a server it can outlive the request. Prefer `withScope()`.
+ */
 export function enterScope(ctx: string | Omit<TenantContext, 'bypass'>): void {
   const frozen = buildFrozenContext(ctx);
+  assertNoTenantSwitch(frozen);
   scopeStorage.enterWith(frozen);
+}
+
+/** Audited escape hatch for running `fn` as another tenant from inside a running scope. */
+export function unsafeSwitchTenant<T>(
+  opts: BypassOptions,
+  ctx: string | Omit<TenantContext, 'bypass'>,
+  fn: () => T,
+  onBypass?: (meta: BypassMeta) => void
+): T {
+  const frozen = buildFrozenContext(ctx);
+  return unsafeBypass(
+    opts,
+    () => scopeStorage.run(frozen, () => settleInScope(fn())),
+    onBypass
+  );
 }
 
 export function unsafeBypass<T>(
@@ -156,7 +211,7 @@ export function unsafeBypass<T>(
     bypass: meta,
   });
 
-  return scopeStorage.run(nextCtx, fn);
+  return scopeStorage.run(nextCtx, () => settleInScope(fn()));
 }
 
 export function getScopeContext(): TenantContext | undefined {

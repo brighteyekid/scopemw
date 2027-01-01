@@ -2,55 +2,58 @@
 
 [Back to Master Index](../../DOCUMENT.md)
 
-## Zero-Config Operator Resolution (Node.js & Edge/ESM)
+Requires `drizzle-orm` 0.31 or newer.
 
-`scopemw` keeps `dependencies: {}` while still injecting native Drizzle SQL `WHERE` predicates automatically:
-
-- **Node.js (`createScopedDrizzle`):** Synchronously resolves `{ eq, and }` from the host application's installed `drizzle-orm` via guarded `createRequire`.
-- **Edge / ESM bundlers (`createScopedDrizzleAsync`):** Falls back to `await import('drizzle-orm')` asynchronously when synchronous `createRequire` is unavailable.
-- **Explicit override:** Pass `{ drizzleOperators: { eq, and } }` explicitly in custom bundlers, or `{ drizzleOperators: false }` to force fail-closed mode without SQL operator injection.
+## Setup
 
 ```ts
-import { eq, sql } from 'drizzle-orm';
-import {
-  createScopedDrizzle,
-  createScopedDrizzleAsync,
-  withDrizzleRls,
-  withTenant,
-} from 'scopemw/drizzle';
+import { createScopedDrizzle, createScopedDrizzleAsync } from 'scopemw/drizzle';
 
-// Node.js synchronous setup
-export const db = createScopedDrizzle(drizzleClient);
+// Node.js: operators are loaded from your installed drizzle-orm
+export const db = createScopedDrizzle(drizzleClient, { excludeModels: ['plans'] });
 
-// Edge / ESM async setup
+// Edge and ESM bundlers
 // export const db = await createScopedDrizzleAsync(drizzleClient);
 ```
 
-## Guarded Query & Mutation Surface
+Every table needs the tenant column or a place in `excludeModels`. A table with neither throws, so a missing column is never mistaken for a shared table. In custom bundlers pass `{ drizzleOperators: { eq, and } }`. With `{ drizzleOperators: false }` reads are verified row by row and writes are rejected.
 
-| Drizzle Operation | Enforced Behavior |
+## Query coverage
+
+| Drizzle API | Behavior |
 | :--- | :--- |
-| `db.select().from(t)` / `selectDistinct()` | Injects `eq(t.tenantId, activeTenant)` (+ `secondaryTenantField` + `actorField`) into `.where()` or automatically at terminal execution (`.then`, `.all`, `.get`, `.values`, `.execute`, `.prepare`). Also enforces `modelModes` & `enforceOperations` when context is missing. |
-| `innerJoin` / `leftJoin` / `rightJoin` / `fullJoin` / `crossJoin` | Resolves joined table's `modelModes` and runs `authorize` (`PolicyDeniedError` on deny). Injects tenant condition onto `ON` clause (and into `WHERE` for `rightJoin`, `fullJoin`, and `crossJoin`). |
-| `db.query.<table>.findMany` / `findFirst` | Injects SQL `where: (fields, ops) => ...` combining user filters with tenant/secondary/actor predicates, plus post-query `assertOwnership()` defense-in-depth. |
-| `db.insert(t).values(...)` | Runs `foreignKeyMap` & `strictForeignKeys` checks, blocks spoofed `tenantId` / `actorId`, and stamps active context fields. |
-| `.onConflictDoUpdate({ target, set, setWhere })` | Guards `set` against tenant/FK spoofing and injects tenant predicate into `setWhere` (respects `enforceOperations: ['insert.onConflictDoUpdate']`). |
-| `db.update(t).set(...).where(...)` | Guards `set` against tenant/actor/FK spoofing and forces `and(userWhere, tenantCond)` at SQL level (or fails closed with `RawQueryBlockedError` if `drizzleOperators: false`). |
-| `db.delete(t).where(...)` | Forces `and(userWhere, tenantCond)` at SQL level so cross-tenant rows can never be deleted. |
-| `db.transaction(async (tx) => ...)` | Automatically wraps `tx` with `createScopedDrizzle(tx, config)` using the same guard configuration. |
-| `db.execute()` / `db.run()` | Blocked with `RawQueryBlockedError` unless inside an allowed `unsafeBypass()`. |
-| `db.scoped(table)` | Helper returning `{ where, insert, assertRows, eq }` for manual composition. |
+| `select`, `selectDistinct` | The tenant condition is added at `from()` and again on every `where()` and join. Your conditions are parenthesized, so a raw `or` cannot escape |
+| Joins (`inner`, `left`, `right`, `full`, `cross`) | Each joined table is filtered in `ON`, and in `WHERE` where the join type needs it |
+| `$with` / `with`, subqueries, `union`, `exists`, `inArray` | Every part must come from the scoped client. Unscoped builders are rejected |
+| `db.query.*` | `where` is scoped at every level of `with`, and returned rows are verified |
+| `$count`, `batch`, `transaction` | Guarded like the queries they contain |
+| `insert().values()` | Every row is checked and stamped |
+| `onConflictDoUpdate` | `set` is checked and `setWhere` gets the tenant condition |
+| `update`, `delete` | `set` cannot change the tenant; the condition is always present, even without `where()` |
+| `.prepare()` | The statement only runs in the scope it was built in |
+| `db.execute`, `run`, `all`, `get`, `values`, `$client`, `session`, unknown methods | Rejected with `RawQueryBlockedError` unless inside `unsafeBypass()` |
+| `insert().select()`, `onDuplicateKeyUpdate` | Rejected |
+
+`sql` fragments in scoped queries are rejected if they contain a subquery, a comment or unbalanced parentheses or quotes. This catches mistakes. It does not make it safe to pass user input to `sql.raw()`.
 
 ## PostgreSQL RLS (`withDrizzleRls`)
 
 ```ts
 await withTenant('org_acme', () =>
-  withDrizzleRls(
-    db,
-    async (tx) => tx.select().from(invoicesTable),
-    { sqlTag: sql, settingName: 'app.current_tenant_id' }
-  )
+  withDrizzleRls(db, async (tx) => tx.select().from(invoicesTable), {
+    settingName: 'app.current_tenant_id', // default
+  })
 );
 ```
 
-Supports `sqlTag: sql` (from `drizzle-orm`), `buildSetConfigQuery`, or `driver: 'pg'`. Validates PostgreSQL setting names against `/^[a-z_][a-z0-9_.]*$/i` and runs `SELECT set_config(..., true)` via the unexported internal RLS bypass so `withDrizzleRls` continues working even when `allowBypass: false`.
+It opens a transaction and runs `SELECT set_config($1, $2, true)` with bound values, so the setting ends with the transaction and is safe behind PgBouncer in transaction mode. Setting names must match `namespace.name`. If you pass `secondarySettingName`, the scope must have a `secondaryTenantId`. Where `sql` cannot be loaded automatically, pass `sqlTag`, `buildSetConfigQuery` or `driver: 'pg'`.
+
+```sql
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.current_tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+```
+
+Superusers and roles with `BYPASSRLS` ignore policies, so the application needs its own role.

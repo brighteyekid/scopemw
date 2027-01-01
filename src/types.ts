@@ -1,3 +1,5 @@
+import type { SchemaInfo } from './schema.js';
+
 export type ScopeMode = 'enforce' | 'shadow';
 export type UniqueStrategy = 'downgrade' | 'post-check' | 'strict';
 export type RelationKind = 'one' | 'many';
@@ -56,7 +58,7 @@ export type ViolationCode =
   | 'OWNERSHIP_MISMATCH'
   | 'POLICY_DENIED';
 
-export type ScopeErrorCode = ViolationCode | 'BYPASS_AUDIT_INVALID';
+export type ScopeErrorCode = ViolationCode | 'BYPASS_AUDIT_INVALID' | 'SCOPE_REENTRY';
 
 export interface ViolationEvent {
   readonly code: ViolationCode;
@@ -100,6 +102,11 @@ export interface ScopeConfig {
   readonly scopedModels?: ReadonlySet<string> | readonly string[];
   readonly excludeModels?: ReadonlySet<string> | readonly string[];
   readonly relationMap?: Readonly<Record<string, RelationTarget>>;
+  /**
+   * Prisma relation field backed by `tenantField` (e.g. `organization` for `orgId`). Detected
+   * automatically; `false` states that no model has one.
+   */
+  readonly tenantRelation?: string | false;
   readonly foreignKeyMap?: Readonly<Record<string, ForeignKeyRule>>;
   readonly strictForeignKeys?: boolean;
   readonly allowedScalarIdFields?: ReadonlySet<string> | readonly string[];
@@ -121,6 +128,9 @@ export interface DrizzleOperators {
   readonly eq: (column: any, value: any) => any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly and: (...conditions: any[]) => any;
+  /** Drizzle's `sql` tag, needed to verify foreign keys when it cannot be loaded automatically. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readonly sql?: any;
 }
 
 export interface DrizzleScopeConfig extends ScopeConfig {
@@ -137,6 +147,12 @@ export interface ResolvedScopeConfig {
   readonly scopedModels?: ReadonlySet<string>;
   readonly excludeModels?: ReadonlySet<string>;
   readonly relationMap: Readonly<Record<string, ResolvedRelationTarget>>;
+  readonly schema?: SchemaInfo;
+  readonly tenantRelation?: string | false;
+  /** @internal Identity is missing: touching any scoped relation is a violation. */
+  readonly missingContext?: boolean;
+  /** @internal This config scopes by actor, so models without the actor column are skipped. */
+  readonly actorPass?: boolean;
   readonly foreignKeyMap: Readonly<Record<string, ResolvedForeignKeyRule>>;
   readonly strictForeignKeys: boolean;
   readonly allowedScalarIdFields?: ReadonlySet<string>;
@@ -161,6 +177,11 @@ export interface PrismaQueryHookParams {
   readonly operation: string;
   readonly args: Record<string, unknown>;
   readonly query: (args: Record<string, unknown>) => Promise<unknown>;
+  /** @internal Present on real Prisma clients. */
+  readonly __internalParams?: {
+    readonly transaction?: { readonly kind?: string };
+    readonly dataPath?: readonly string[];
+  };
 }
 
 export interface PrismaLikeClient {

@@ -132,7 +132,7 @@ describe('Drizzle adapter & Postgres RLS', () => {
       onViolation: (e) => violations.push(e),
     });
 
-    db.select?.();
+    (db.select?.() as { from: (t: string) => unknown }).from('invoices');
     assert.equal(violations.length, 1);
     assert.equal(violations[0]?.code, 'MISSING_CONTEXT');
   });
@@ -158,11 +158,29 @@ describe('Drizzle adapter & Postgres RLS', () => {
       /Invalid PostgreSQL RLS setting name/
     );
 
-    // Missing sqlTag / buildSetConfigQuery / driver:"pg" fails loudly
+    // Built-in settings such as `role` would change privileges instead of carrying a tenant
+    for (const settingName of ['role', 'search_path', 'app.a.b', 'app.', '.tenant', 'app.tenant\n']) {
+      await assert.rejects(
+        () => withTenant('org_a', () => withDrizzleRls(raw, async () => 'nope', { settingName, driver: 'pg' })),
+        /Invalid PostgreSQL RLS setting name/,
+        settingName
+      );
+    }
+
+    // A configured secondary setting without a value fails closed
     await assert.rejects(
-      () => withTenant('org_a', () => withDrizzleRls(raw, async () => 'nope', {})),
-      /requires `sqlTag: sql`/
+      () =>
+        withTenant('org_a', () =>
+          withDrizzleRls(raw, async () => 'nope', { secondarySettingName: 'app.workspace', driver: 'pg' })
+        ),
+      MissingScopeContextError
     );
+    assert.equal(raw.executed.length, 0);
+
+    // Without options the installed drizzle-orm `sql` tag builds a parameterized statement
+    await withTenant("org'; DROP TABLE users; --", () => withDrizzleRls(raw, async () => 'ok'));
+    const auto = raw.executed.pop() as { queryChunks: unknown[] };
+    assert.ok(auto.queryChunks.includes("org'; DROP TABLE users; --"));
 
     // Drizzle sqlTag constructs genuine tagged SQL object
     const mockSqlTag = (strings: TemplateStringsArray, ...values: unknown[]) => ({

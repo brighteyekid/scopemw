@@ -183,7 +183,18 @@ describe('guard engine', () => {
         invoices: 'Invoice',
         payments: 'Payment',
         customer: { model: 'Customer', kind: 'one' },
+        publicProfile: { model: 'PublicProfile', kind: 'one' },
       },
+    });
+
+    it('fails closed on relations it cannot identify', () => {
+      for (const args of [
+        { include: { mystery: true } },
+        { select: { mystery: { select: { id: true } } } },
+        { include: { _count: true } },
+      ]) {
+        assert.throws(() => guardNestedRelations(args, config, 'org_a'), CrossTenantSpoofError);
+      }
     });
 
     it('transforms boolean to-many include/select into tenant-filtered objects', () => {

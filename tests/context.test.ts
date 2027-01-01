@@ -8,10 +8,11 @@ import {
   registerGlobalBypassAuditor,
   requireTenantId,
   unsafeBypass,
+  unsafeSwitchTenant,
   withScope,
   withTenant,
 } from '../src/context.js';
-import { BypassAuditError, MissingScopeContextError } from '../src/errors.js';
+import { BypassAuditError, MissingScopeContextError, ScopeReentryError } from '../src/errors.js';
 import type { BypassMeta } from '../src/types.js';
 
 function sleep(ms: number): Promise<void> {
@@ -44,25 +45,60 @@ describe('context (AsyncLocalStorage isolation)', () => {
     assert.equal(getScopeContext(), undefined);
   });
 
-  it('supports nested scopes and restores outer tenant on exit', async () => {
-    await withScope(
-      { tenantId: 'org_outer', secondaryTenantId: 'ws_1', actorId: 'usr_1', requestId: 'req_1' },
-      async () => {
-        assert.equal(getScopeContext()?.tenantId, 'org_outer');
-        assert.equal(getScopeContext()?.secondaryTenantId, 'ws_1');
-        assert.equal(getScopeContext()?.actorId, 'usr_1');
-        assert.equal(getScopeContext()?.requestId, 'req_1');
+  it('refuses to switch tenant inside a running scope and keeps the outer scope intact', async () => {
+    const outer = { tenantId: 'org_outer', secondaryTenantId: 'ws_1', actorId: 'usr_1', requestId: 'req_1' };
+    await withScope(outer, async () => {
+      let ran = false;
+      const attempts = [
+        () => withTenant('org_inner', () => (ran = true)),
+        () => withScope({ tenantId: 'org_inner' }, () => (ran = true)),
+        () => withScope({ tenantId: 'org_outer', secondaryTenantId: 'ws_2' }, () => (ran = true)),
+        () => withScope({ tenantId: 'org_outer' }, () => (ran = true)),
+        () => enterScope('org_inner'),
+      ];
+      for (const attempt of attempts) assert.throws(attempt, ScopeReentryError);
+      await sleep(2);
+      assert.equal(ran, false);
+      assert.deepEqual(getScopeContext(), outer);
 
-        await withTenant('org_inner', async () => {
+      // Re-entering the same tenant keeps workspace and actor instead of dropping them
+      withTenant('org_outer', () => assert.deepEqual(getScopeContext(), outer));
+    });
+  });
+
+  it('unsafeSwitchTenant switches with an audit record and restores the outer tenant', async () => {
+    const audited: BypassMeta[] = [];
+    const opts = { reason: 'merge org accounts', actor: 'job:merge' };
+    await withTenant('org_outer', async () => {
+      await unsafeSwitchTenant(
+        opts,
+        'org_inner',
+        async () => {
           await sleep(2);
           assert.equal(requireTenantId(), 'org_inner');
-          assert.equal(getScopeContext()?.secondaryTenantId, undefined);
-        });
+          assert.equal(isScopeBypassed(), false);
+          assert.throws(() => withTenant('org_outer', () => 'never'), ScopeReentryError);
+        },
+        (m) => audited.push(m)
+      );
+      assert.equal(requireTenantId(), 'org_outer');
+      assert.throws(
+        () => unsafeSwitchTenant({ reason: '', actor: '' }, 'org_inner', () => 'never'),
+        BypassAuditError
+      );
+    });
+    assert.deepEqual(audited.map((m) => m.actor), ['job:merge']);
+  });
 
-        assert.equal(requireTenantId(), 'org_outer');
-        assert.equal(getScopeContext()?.secondaryTenantId, 'ws_1');
-      }
-    );
+  it('rejects control characters in tenant ids', () => {
+    for (const bad of ['org\0a', 'org\na', 'org\x7fa']) {
+      assert.throws(() => withTenant(bad, () => 'never'), MissingScopeContextError);
+    }
+  });
+
+  it('starts lazy ORM queries while the scope is still active', async () => {
+    const lazy = { then: (ok: (v: unknown) => void) => ok(getScopeContext()?.tenantId) };
+    assert.equal(await withTenant('org_lazy', () => lazy as unknown as Promise<string>), 'org_lazy');
   });
 
   it('enforces 1,000-way concurrent Promise.all isolation with zero context bleed', async () => {
@@ -141,7 +177,7 @@ describe('context (AsyncLocalStorage isolation)', () => {
   });
 
   it('enterScope binds context across subsequent async ticks inside an isolated async chain', async () => {
-    const observed = await withTenant('org_placeholder', async () => {
+    const observed = await Promise.resolve().then(async () => {
       enterScope({ tenantId: 'org_entered', secondaryTenantId: 'ws_entered' });
       await sleep(2);
       return getScopeContext();

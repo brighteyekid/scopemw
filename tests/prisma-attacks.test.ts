@@ -631,7 +631,7 @@ describe('Prisma 12-vector BOLA/IDOR attack-defense matrix + P0/P1 regressions',
 
     assert.deepEqual(
       violations.map((v) => v.code),
-      ['MISSING_CONTEXT', 'CROSS_TENANT_SPOOF', 'RAW_QUERY_BLOCKED']
+      ['MISSING_CONTEXT', 'CROSS_TENANT_SPOOF', 'OWNERSHIP_MISMATCH', 'OWNERSHIP_MISMATCH', 'RAW_QUERY_BLOCKED']
     );
     assert.ok(violations.every((v) => v.mode === 'shadow' && typeof v.stack === 'string'));
   });

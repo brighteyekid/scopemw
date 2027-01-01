@@ -152,4 +152,50 @@ describe('HTTP framework adapters', () => {
 
     await assert.rejects(() => deleteInvoice({}, 'inv_123'), MissingScopeContextError);
   });
+
+  describe('unusable resolver results never reach the handler', () => {
+    const unusable: Array<[string, () => unknown]> = [
+      ['duplicate header array', () => ['org_a', 'org_b']],
+      ['empty string', () => ''],
+      ['whitespace', () => '  '],
+      ['object without tenantId', () => ({ roles: ['admin'] })],
+      ['number', () => 42],
+      ['control character', () => 'org_a\0'],
+      ['malformed roles', () => ({ tenantId: 'org_a', roles: 'admin' })],
+      ['throwing resolver', () => { throw new Error('bad token'); }],
+    ];
+    for (const [name, resolve] of unusable) {
+      for (const isAsync of [false, true]) {
+        it(`${name} (${isAsync ? 'async' : 'sync'})`, async () => {
+          const resolveTenant = (isAsync ? async () => resolve() : resolve) as () => string;
+          const outcome = (start: (pass: () => void, stop: () => void) => void): Promise<string> =>
+            new Promise((done) => start(() => done('handler ran'), () => done('stopped')));
+
+          assert.equal(
+            await outcome((pass, stop) => {
+              const res = { status: () => res, json: stop };
+              try {
+                expressScopeMiddleware({ resolveTenant })({}, res, (err) => (err ? stop() : pass()));
+              } catch {
+                stop(); // Express forwards synchronous throws to its error handler
+              }
+            }),
+            'stopped'
+          );
+          assert.equal(
+            await outcome((pass, stop) => {
+              const reply = { code: () => reply, send: stop };
+              fastifyScopeHook({ resolveTenant })({}, reply, (err) => (err ? stop() : pass()));
+            }),
+            'stopped'
+          );
+          await outcome((pass, stop) => {
+            const c = { json: () => stop() };
+            honoScopeMiddleware({ resolveTenant })(c, async () => pass()).catch(stop);
+          }).then((r) => assert.equal(r, 'stopped'));
+          await assert.rejects(withTenantAction(resolveTenant, () => 'handler ran')());
+        });
+      }
+    }
+  });
 });

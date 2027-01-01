@@ -33,7 +33,7 @@ try {
       import { honoScopeMiddleware as h2 } from 'scopemw/hono';
       import { withTenantAction as n2 } from 'scopemw/next';
 
-      const forbidden = ['withInternalRlsBypass', 'isInternalRlsBypass', 'withRlsTransactionScope', 'isInsideRlsTransaction'];
+      const forbidden = ['withInternalRlsBypass', 'isInternalRlsBypass', 'materialize', 'collectCursors', 'resolveRlsSettings', 'collectSchemaForeignKeys', 'relationsToLookUp'];
       for (const k of forbidden) {
         if (k in rootEsm) throw new Error('SECURITY VIOLATION: internal helper leaked on ESM root export: ' + k);
       }
@@ -63,7 +63,7 @@ try {
       const hono = require('scopemw/hono');
       const next = require('scopemw/next');
 
-      const forbidden = ['withInternalRlsBypass', 'isInternalRlsBypass', 'withRlsTransactionScope', 'isInsideRlsTransaction'];
+      const forbidden = ['withInternalRlsBypass', 'isInternalRlsBypass', 'materialize', 'collectCursors', 'resolveRlsSettings', 'collectSchemaForeignKeys', 'relationsToLookUp'];
       for (const k of forbidden) {
         if (k in root) throw new Error('SECURITY VIOLATION: internal helper leaked on CJS root export: ' + k);
       }
@@ -84,9 +84,39 @@ try {
     { cwd: tmpDir, stdio: 'inherit' }
   );
 
+  // Type resolution for ESM and CommonJS consumers under every supported moduleResolution
+  const subpaths = ['', '/prisma', '/drizzle', '/http', '/express', '/fastify', '/hono', '/next'];
+  const source = subpaths
+    .map((p, i) => `import { withTenant as t${i} } from 'scopemw${p}';\nconst r${i}: number = t${i}('a', () => 1);\nvoid r${i};`)
+    .join('\n');
+  for (const file of ['esm.mts', 'cjs.cts']) fs.writeFileSync(path.join(tmpDir, file), source);
+  for (const [module, moduleResolution] of [
+    ['NodeNext', 'NodeNext'],
+    ['Node16', 'Node16'],
+    ['ESNext', 'Bundler'],
+  ]) {
+    execFileSync(
+      process.execPath,
+      [
+        path.join(repoDir, 'node_modules/typescript/bin/tsc'),
+        '--noEmit', '--strict', '--target', 'ES2022', '--types', 'node',
+        '--typeRoots', path.join(repoDir, 'node_modules/@types'),
+        '--module', module, '--moduleResolution', moduleResolution,
+        ...(module === 'ESNext' ? ['esm.mts'] : ['esm.mts', 'cjs.cts']),
+      ],
+      { cwd: tmpDir, stdio: 'inherit' }
+    );
+  }
+  console.log('Type smoke test: PASS (8 entrypoints under NodeNext, Node16 and Bundler)');
+
+  const stray = packInfo.files.map((f) => f.path).filter((f) => !/^(dist\/(esm|cjs)\/|README\.md$|LICENSE$|package\.json$)/.test(f));
+  if (stray.length > 0) throw new Error(`Unexpected files in tarball: ${stray.join(', ')}`);
+  const deps = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8')).dependencies;
+  if (Object.keys(deps ?? {}).length > 0) throw new Error('Runtime dependencies are not allowed');
+
   console.log(`Tarball size: ${packInfo.size} bytes (${(packInfo.size / 1024).toFixed(1)} KB)`);
-  if (packInfo.size > 25_600) {
-    throw new Error(`Packed tarball exceeded 25 KB budget: ${packInfo.size} bytes`);
+  if (packInfo.size > 32_768) {
+    throw new Error(`Packed tarball exceeded 32 KB budget: ${packInfo.size} bytes`);
   }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
