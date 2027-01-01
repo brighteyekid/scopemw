@@ -158,7 +158,7 @@
     "@prisma/client": "~6.12.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/express": "^5.0.6",
-    "@types/node": "^20.17.0",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "better-sqlite3": "^11.10.0",
     "drizzle-orm": "^0.45.4",
