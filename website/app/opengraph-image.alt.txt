@@ -1,0 +1,1 @@
+Every query stays inside its tenant. Tenant isolation for Prisma and Drizzle.

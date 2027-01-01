@@ -10,12 +10,13 @@ function compactDts(dir) {
       compactDts(full);
     } else if (entry.name.endsWith('.d.ts')) {
       const dts = fs.readFileSync(full, 'utf8');
-      const compact = dts
-        .replace(/\/\*\*[\s\S]*?\*\//g, '')
-        .replace(/^\s*\/\/.*$/gm, '')
-        .replace(/^\s+/gm, '')
-        .replace(/\n{2,}/g, '\n')
-        .trim() + '\n';
+      const compact =
+        dts
+          .replace(/\/\*\*[\s\S]*?\*\//g, '')
+          .replace(/^\s*\/\/.*$/gm, '')
+          .replace(/^\s+/gm, '')
+          .replace(/\n{2,}/g, '\n')
+          .trim() + '\n';
       fs.writeFileSync(full, compact);
     } else if (entry.name.endsWith('.js')) {
       fs.unlinkSync(full);

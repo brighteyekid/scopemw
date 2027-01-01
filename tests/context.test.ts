@@ -46,7 +46,12 @@ describe('context (AsyncLocalStorage isolation)', () => {
   });
 
   it('refuses to switch tenant inside a running scope and keeps the outer scope intact', async () => {
-    const outer = { tenantId: 'org_outer', secondaryTenantId: 'ws_1', actorId: 'usr_1', requestId: 'req_1' };
+    const outer = {
+      tenantId: 'org_outer',
+      secondaryTenantId: 'ws_1',
+      actorId: 'usr_1',
+      requestId: 'req_1',
+    };
     await withScope(outer, async () => {
       let ran = false;
       const attempts = [
@@ -87,7 +92,10 @@ describe('context (AsyncLocalStorage isolation)', () => {
         BypassAuditError
       );
     });
-    assert.deepEqual(audited.map((m) => m.actor), ['job:merge']);
+    assert.deepEqual(
+      audited.map((m) => m.actor),
+      ['job:merge']
+    );
   });
 
   it('rejects control characters in tenant ids', () => {
@@ -98,7 +106,10 @@ describe('context (AsyncLocalStorage isolation)', () => {
 
   it('starts lazy ORM queries while the scope is still active', async () => {
     const lazy = { then: (ok: (v: unknown) => void) => ok(getScopeContext()?.tenantId) };
-    assert.equal(await withTenant('org_lazy', () => lazy as unknown as Promise<string>), 'org_lazy');
+    assert.equal(
+      await withTenant('org_lazy', () => lazy as unknown as Promise<string>),
+      'org_lazy'
+    );
   });
 
   it('enforces 1,000-way concurrent Promise.all isolation with zero context bleed', async () => {
@@ -128,10 +139,7 @@ describe('context (AsyncLocalStorage isolation)', () => {
   });
 
   it('rejects unsafeBypass with missing, empty, or short reason/actor', () => {
-    assert.throws(
-      () => unsafeBypass({ reason: '', actor: 'cron' }, () => true),
-      BypassAuditError
-    );
+    assert.throws(() => unsafeBypass({ reason: '', actor: 'cron' }, () => true), BypassAuditError);
     assert.throws(
       () => unsafeBypass({ reason: '1234', actor: 'cron' }, () => true),
       BypassAuditError

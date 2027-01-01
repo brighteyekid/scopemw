@@ -87,7 +87,9 @@ describe('Adversarial Fuzzing & Memory-Safety Suite', () => {
       if (res.spoofed) {
         detected++;
       } else {
-        assert.fail(`False negative on fuzz case #${i} (depth=${targetDepth}): ${JSON.stringify(tree)}`);
+        assert.fail(
+          `False negative on fuzz case #${i} (depth=${targetDepth}): ${JSON.stringify(tree)}`
+        );
       }
     }
 
@@ -102,7 +104,9 @@ describe('Adversarial Fuzzing & Memory-Safety Suite', () => {
     const circular: Record<string, unknown> = { status: 'OPEN' };
     circular.self = circular;
 
-    const protoPolluted = JSON.parse('{"__proto__":{"tenantId":"org_victim"},"constructor":{"prototype":{"tenantId":"org_victim"}}}');
+    const protoPolluted = JSON.parse(
+      '{"__proto__":{"tenantId":"org_victim"},"constructor":{"prototype":{"tenantId":"org_victim"}}}'
+    );
 
     const exoticInputs: unknown[] = [
       new Date(),
@@ -130,7 +134,10 @@ describe('Adversarial Fuzzing & Memory-Safety Suite', () => {
         assert.doesNotThrow(() => wrapWhereStrict(input, 'tenantId', 'org_attacker'));
       } else {
         // Silently dropping the filter would widen the query to everything the tenant owns.
-        assert.throws(() => wrapWhereStrict(input, 'tenantId', 'org_attacker'), CrossTenantSpoofError);
+        assert.throws(
+          () => wrapWhereStrict(input, 'tenantId', 'org_attacker'),
+          CrossTenantSpoofError
+        );
       }
     }
 
@@ -157,10 +164,7 @@ describe('Adversarial Fuzzing & Memory-Safety Suite', () => {
     }
 
     // Numeric 123 vs string '123' type confusion
-    assert.equal(
-      inspectWhereForSpoofing({ tenantId: 123 }, 'tenantId', '123').spoofed,
-      true
-    );
+    assert.equal(inspectWhereForSpoofing({ tenantId: 123 }, 'tenantId', '123').spoofed, true);
   });
 
   it('Heap / memory retention gate: 50,000 sequential scope + guard cycles show bounded memory growth', () => {

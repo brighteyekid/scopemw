@@ -8,6 +8,17 @@ export interface ScopeErrorMetadata {
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
+// Spelled out because the published bundle is minified, which renames the classes.
+const ERROR_NAMES: Record<ScopeErrorCode, string> = {
+  MISSING_CONTEXT: 'MissingScopeContextError',
+  CROSS_TENANT_SPOOF: 'CrossTenantSpoofError',
+  RAW_QUERY_BLOCKED: 'RawQueryBlockedError',
+  OWNERSHIP_MISMATCH: 'OwnershipMismatchError',
+  BYPASS_AUDIT_INVALID: 'BypassAuditError',
+  POLICY_DENIED: 'PolicyDeniedError',
+  SCOPE_REENTRY: 'ScopeReentryError',
+};
+
 export class ScopeError extends Error {
   public readonly code: ScopeErrorCode;
   public readonly httpStatus: number;
@@ -17,14 +28,9 @@ export class ScopeError extends Error {
   public readonly attemptedTenantId?: unknown;
   public readonly details?: Readonly<Record<string, unknown>>;
 
-  constructor(
-    code: ScopeErrorCode,
-    message: string,
-    httpStatus = 403,
-    meta?: ScopeErrorMetadata
-  ) {
+  constructor(code: ScopeErrorCode, message: string, httpStatus = 403, meta?: ScopeErrorMetadata) {
     super(message);
-    this.name = new.target.name;
+    this.name = ERROR_NAMES[code];
     this.code = code;
     this.httpStatus = httpStatus;
     if (meta) {
@@ -39,7 +45,10 @@ export class ScopeError extends Error {
 }
 
 export class MissingScopeContextError extends ScopeError {
-  constructor(message = 'Tenant scope context is missing. Wrap execution in withTenant() or withScope().', meta?: ScopeErrorMetadata) {
+  constructor(
+    message = 'Tenant scope context is missing. Wrap execution in withTenant() or withScope().',
+    meta?: ScopeErrorMetadata
+  ) {
     super('MISSING_CONTEXT', message, 500, meta);
   }
 }
@@ -73,10 +82,7 @@ export class BypassAuditError extends ScopeError {
 }
 
 export class PolicyDeniedError extends ScopeError {
-  constructor(
-    message = 'Access denied by scopemw authorize policy.',
-    meta?: ScopeErrorMetadata
-  ) {
+  constructor(message = 'Access denied by scopemw authorize policy.', meta?: ScopeErrorMetadata) {
     super('POLICY_DENIED', message, 403, meta);
   }
 }

@@ -1,10 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  CrossTenantSpoofError,
-  createPrismaScopeExtension,
-  withTenant,
-} from '../src/index.js';
+import { CrossTenantSpoofError, createPrismaScopeExtension, withTenant } from '../src/index.js';
 import type { PrismaLikeClient, PrismaQueryHookParams, ScopeConfig } from '../src/types.js';
 
 function createHarness(config: ScopeConfig, client?: PrismaLikeClient) {
@@ -211,7 +207,10 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
         },
       })
     );
-    assert.equal((createArgs?.data as Record<string, any>).unmappedItems.create.tenantId, 'org_attacker');
+    assert.equal(
+      (createArgs?.data as Record<string, any>).unmappedItems.create.tenantId,
+      'org_attacker'
+    );
 
     await assert.rejects(
       () =>
@@ -296,7 +295,9 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
     await assert.rejects(
       () =>
         withTenant('org_attacker', () =>
-          run('Invoice', 'findMany', { where: { tenantId: { in: ['org_attacker', 'org_victim'] } } })
+          run('Invoice', 'findMany', {
+            where: { tenantId: { in: ['org_attacker', 'org_victim'] } },
+          })
         ),
       CrossTenantSpoofError
     );
@@ -314,18 +315,20 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
     const { capturedArgs: undefArgs } = await withTenant('org_attacker', () =>
       run('Invoice', 'findMany', { where: { tenantId: undefined } })
     );
-    assert.deepEqual((undefArgs?.where as Record<string, any>).AND[1], { tenantId: 'org_attacker' });
+    assert.deepEqual((undefArgs?.where as Record<string, any>).AND[1], {
+      tenantId: 'org_attacker',
+    });
 
     await assert.rejects(
       () =>
-        withTenant('org_attacker', () =>
-          run('Invoice', 'findMany', { where: { tenantId: null } })
-        ),
+        withTenant('org_attacker', () => run('Invoice', 'findMany', { where: { tenantId: null } })),
       CrossTenantSpoofError
     );
 
     // __proto__ pollution attempt in JSON-parsed payload throws CrossTenantSpoofError and never pollutes Object.prototype
-    const protoPayload = JSON.parse('{"where":{"__proto__":{"tenantId":"org_victim"},"id":"inv_1"}}') as Record<string, unknown>;
+    const protoPayload = JSON.parse(
+      '{"where":{"__proto__":{"tenantId":"org_victim"},"id":"inv_1"}}'
+    ) as Record<string, unknown>;
     await assert.rejects(
       () => withTenant('org_attacker', () => run('Invoice', 'findMany', protoPayload)),
       CrossTenantSpoofError
@@ -345,10 +348,7 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
       () =>
         withTenant('org_attacker', () =>
           run('Invoice', 'createMany', {
-            data: [
-              { amount: 10 },
-              { amount: 20, tenantId: 'org_victim' },
-            ],
+            data: [{ amount: 10 }, { amount: 20, tenantId: 'org_victim' }],
           })
         ),
       CrossTenantSpoofError
@@ -405,7 +405,8 @@ describe('Adversarial Security: Prisma Nested Writes, Relation Filter Oracles & 
         },
       })
     );
-    const nestedCustomerIs = (capturedArgs?.include as Record<string, any>).invoices.where.AND[0].customer.is;
+    const nestedCustomerIs = (capturedArgs?.include as Record<string, any>).invoices.where.AND[0]
+      .customer.is;
     assert.deepEqual(nestedCustomerIs, {
       AND: [{ secretNote: { startsWith: 'a' } }, { tenantId: 'org_attacker' }],
     });

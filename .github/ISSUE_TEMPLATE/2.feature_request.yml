@@ -1,0 +1,17 @@
+name: Request a feature
+description: Suggest an improvement.
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What would you like to happen?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What have you tried instead?

@@ -38,7 +38,8 @@ function parseInlineSchema(text: unknown): Map<string, RelationShape> {
   for (const [, model, body] of source.matchAll(/^\s*model\s+(\w+)\s*\{([^}]*)\}/gm)) {
     for (const [, field, list, rest] of body!.matchAll(/^[ \t]*(\w+)[ \t]+\w+(\[\])?\??(.*)$/gm)) {
       const columns = (key: string): string[] =>
-        new RegExp(`@relation\\(.*\\b${key}:\\s*\\[([^\\]]*)\\]`).exec(rest!)?.[1]?.match(/\w+/g) ?? [];
+        new RegExp(`@relation\\(.*\\b${key}:\\s*\\[([^\\]]*)\\]`).exec(rest!)?.[1]?.match(/\w+/g) ??
+        [];
       shapes.set(`${model}.${field}`, {
         kind: list ? 'many' : 'one',
         fromFields: columns('fields'),
@@ -58,7 +59,9 @@ export function readPrismaSchema(client: unknown): SchemaInfo | undefined {
   let shapes: Map<string, RelationShape> | undefined;
 
   const models = new Map<string, { fields: Set<string>; relations: Map<string, SchemaRelation> }>();
-  for (const [name, def] of Object.entries(raw as Record<string, { fields: readonly DataModelField[] }>)) {
+  for (const [name, def] of Object.entries(
+    raw as Record<string, { fields: readonly DataModelField[] }>
+  )) {
     const relations = new Map<string, SchemaRelation>();
     for (const f of def.fields) {
       // Composite types are also kind "object" but never leave the row.
@@ -67,7 +70,9 @@ export function readPrismaSchema(client: unknown): SchemaInfo | undefined {
         model: f.type.toLowerCase(),
         ...(f.relationName ? { relationName: f.relationName } : {}),
         ...(f.isList === undefined
-          ? (shapes ??= parseInlineSchema(internals?._engineConfig?.inlineSchema)).get(`${name}.${f.name}`)
+          ? (shapes ??= parseInlineSchema(internals?._engineConfig?.inlineSchema)).get(
+              `${name}.${f.name}`
+            )
           : {
               kind: f.isList ? ('many' as const) : ('one' as const),
               fromFields: f.relationFromFields ?? [],

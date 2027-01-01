@@ -16,7 +16,7 @@ function validateTenantId(tenantId: unknown): string {
   if (trimmed.length === 0) {
     throw new MissingScopeContextError('Invalid tenantId: must not be empty or whitespace.');
   }
-  // eslint-disable-next-line no-control-regex
+
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
     throw new MissingScopeContextError('Invalid tenantId: must not contain control characters.');
   }
@@ -112,7 +112,8 @@ function assertNoTenantSwitch(next: TenantContext): void {
   if (!current || current.bypass || current.tenantId.length === 0) return;
   const switched =
     current.tenantId !== next.tenantId ||
-    (current.secondaryTenantId !== undefined && current.secondaryTenantId !== next.secondaryTenantId);
+    (current.secondaryTenantId !== undefined &&
+      current.secondaryTenantId !== next.secondaryTenantId);
   if (switched) {
     throw new ScopeReentryError(
       `Refusing to switch tenant scope from "${current.tenantId}" to "${next.tenantId}" inside a running scope. Use unsafeSwitchTenant() for an audited switch.`,
@@ -159,11 +160,7 @@ export function unsafeSwitchTenant<T>(
   onBypass?: (meta: BypassMeta) => void
 ): T {
   const frozen = buildFrozenContext(ctx);
-  return unsafeBypass(
-    opts,
-    () => scopeStorage.run(frozen, () => settleInScope(fn())),
-    onBypass
-  );
+  return unsafeBypass(opts, () => scopeStorage.run(frozen, () => settleInScope(fn())), onBypass);
 }
 
 export function unsafeBypass<T>(

@@ -6,3 +6,8 @@ dist/
 .env*
 LAUNCH_KIT.md
 _launch_assets/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.playwright-mcp/

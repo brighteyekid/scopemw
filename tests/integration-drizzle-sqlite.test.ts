@@ -47,15 +47,33 @@ function createRealSqliteFixture() {
 
   const realDb = drizzle(sqlite);
 
-  realDb.insert(customers).values([
-    { id: 'cust_a1', tenantId: 'org_attacker', name: 'Attacker Corp' },
-    { id: 'cust_v1', tenantId: 'org_victim', name: 'Victim Corp' },
-  ]).run();
+  realDb
+    .insert(customers)
+    .values([
+      { id: 'cust_a1', tenantId: 'org_attacker', name: 'Attacker Corp' },
+      { id: 'cust_v1', tenantId: 'org_victim', name: 'Victim Corp' },
+    ])
+    .run();
 
-  realDb.insert(invoices).values([
-    { id: 'inv_a1', tenantId: 'org_attacker', customerId: 'cust_a1', amount: 1200, pii: 'OWN-DATA' },
-    { id: 'inv_v1', tenantId: 'org_victim', customerId: 'cust_v1', amount: 99000, pii: 'VICTIM-SSN-999' },
-  ]).run();
+  realDb
+    .insert(invoices)
+    .values([
+      {
+        id: 'inv_a1',
+        tenantId: 'org_attacker',
+        customerId: 'cust_a1',
+        amount: 1200,
+        pii: 'OWN-DATA',
+      },
+      {
+        id: 'inv_v1',
+        tenantId: 'org_victim',
+        customerId: 'cust_v1',
+        amount: 99000,
+        pii: 'VICTIM-SSN-999',
+      },
+    ])
+    .run();
 
   return { sqlite, realDb };
 }
@@ -64,7 +82,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('1. unscoped select().from(invoices) automatically throws OwnershipMismatchError on real SQLite rows', async () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, { drizzleOperators: false }) as unknown as typeof realDb & {
+      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
+        drizzleOperators: false,
+      }) as unknown as typeof realDb & {
         scoped: ReturnType<typeof createScopedDrizzle>['scoped'];
       };
 
@@ -87,7 +107,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('2. properly scoped select().from(invoices).where(eq(...)) returns only active tenant rows', async () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb) as unknown as typeof realDb & {
+      const db = createScopedDrizzle(
+        realDb as unknown as DrizzleLikeDb
+      ) as unknown as typeof realDb & {
         scoped: ReturnType<typeof createScopedDrizzle>['scoped'];
       };
 
@@ -106,7 +128,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('3. db.scoped(invoices).insert() stamps tenantId into real SQLite and blocks spoofed INSERT before DB', async () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb) as unknown as typeof realDb & {
+      const db = createScopedDrizzle(
+        realDb as unknown as DrizzleLikeDb
+      ) as unknown as typeof realDb & {
         scoped: ReturnType<typeof createScopedDrizzle>['scoped'];
       };
 
@@ -136,7 +160,10 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
       });
 
       const allRows = realDb.select().from(invoices).all();
-      assert.equal(allRows.some((r) => r.id === 'inv_spoof'), false);
+      assert.equal(
+        allRows.some((r) => r.id === 'inv_spoof'),
+        false
+      );
       const inserted = allRows.find((r) => r.id === 'inv_a2');
       assert.equal(inserted?.tenantId, 'org_attacker');
       assert.equal(inserted?.amount, 4500);
@@ -148,7 +175,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('4. raw SQL db.run() / db.execute() fails with RawQueryBlockedError unless wrapped in unsafeBypass()', async () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb) as unknown as typeof realDb & {
+      const db = createScopedDrizzle(
+        realDb as unknown as DrizzleLikeDb
+      ) as unknown as typeof realDb & {
         scoped: ReturnType<typeof createScopedDrizzle>['scoped'];
       };
 
@@ -193,7 +222,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('6. fail-closed mode (drizzleOperators: false) blocks update/delete and leaves victim row untouched', () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, { drizzleOperators: false }) as unknown as typeof realDb;
+      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
+        drizzleOperators: false,
+      }) as unknown as typeof realDb;
 
       assert.throws(
         () =>
@@ -234,23 +265,40 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
       withTenant('org_attacker', () => {
         // Cross-tenant update affects 0 rows -> victim untouched
         db.update(invoices).set({ amount: 0 }).where(eq(invoices.id, 'inv_v1')).run();
-        const victimAfterUpdate = realDb.select().from(invoices).where(eq(invoices.id, 'inv_v1')).all();
+        const victimAfterUpdate = realDb
+          .select()
+          .from(invoices)
+          .where(eq(invoices.id, 'inv_v1'))
+          .all();
         assert.equal(victimAfterUpdate[0]?.amount, 99000);
 
         // Own-tenant update succeeds
         db.update(invoices).set({ amount: 500 }).where(eq(invoices.id, 'inv_a1')).run();
-        const ownAfterUpdate = realDb.select().from(invoices).where(eq(invoices.id, 'inv_a1')).all();
+        const ownAfterUpdate = realDb
+          .select()
+          .from(invoices)
+          .where(eq(invoices.id, 'inv_a1'))
+          .all();
         assert.equal(ownAfterUpdate[0]?.amount, 500);
 
         // Reassigning tenantId in update().set() throws CrossTenantSpoofError
         assert.throws(
-          () => db.update(invoices).set({ tenantId: 'org_victim' }).where(eq(invoices.id, 'inv_a1')).run(),
+          () =>
+            db
+              .update(invoices)
+              .set({ tenantId: 'org_victim' })
+              .where(eq(invoices.id, 'inv_a1'))
+              .run(),
           CrossTenantSpoofError
         );
 
         // Cross-tenant delete affects 0 rows -> victim untouched
         db.delete(invoices).where(eq(invoices.id, 'inv_v1')).run();
-        const victimAfterDelete = realDb.select().from(invoices).where(eq(invoices.id, 'inv_v1')).all();
+        const victimAfterDelete = realDb
+          .select()
+          .from(invoices)
+          .where(eq(invoices.id, 'inv_v1'))
+          .all();
         assert.equal(victimAfterDelete.length, 1);
 
         // Insert with spoofed tenantId throws CrossTenantSpoofError before SQLite executes
@@ -279,7 +327,11 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
           } as typeof invoices.$inferInsert)
           .run();
 
-        const stampedRow = realDb.select().from(invoices).where(eq(invoices.id, 'auto_stamped')).all();
+        const stampedRow = realDb
+          .select()
+          .from(invoices)
+          .where(eq(invoices.id, 'auto_stamped'))
+          .all();
         assert.equal(stampedRow.length, 1);
         assert.equal(stampedRow[0]?.tenantId, 'org_attacker');
 
@@ -300,7 +352,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('8. db.transaction() wraps tx with scopemw in both default and auto-inject modes', () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const defaultDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, { drizzleOperators: false }) as unknown as typeof realDb;
+      const defaultDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
+        drizzleOperators: false,
+      }) as unknown as typeof realDb;
       assert.throws(
         () =>
           withTenant('org_attacker', () =>
@@ -332,7 +386,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('9. partial select({ id, pii }) omitting tenantId fails closed in default mode and returns [] at SQL level in auto-inject mode', async () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const defaultDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, { drizzleOperators: false }) as unknown as typeof realDb;
+      const defaultDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
+        drizzleOperators: false,
+      }) as unknown as typeof realDb;
       await assert.rejects(
         () =>
           withTenant('org_attacker', async () =>
@@ -362,7 +418,9 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
   it('10. insert().onConflictDoUpdate() fails closed in default mode and isolates setWhere + blocks tenantId spoof in auto-inject mode', () => {
     const { sqlite, realDb } = createRealSqliteFixture();
     try {
-      const defaultDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, { drizzleOperators: false }) as unknown as typeof realDb;
+      const defaultDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
+        drizzleOperators: false,
+      }) as unknown as typeof realDb;
       assert.throws(
         () =>
           withTenant('org_attacker', () =>
@@ -382,7 +440,10 @@ describe('Real-Engine Integration: Drizzle ORM + better-sqlite3 (zero mocks)', (
           ),
         RawQueryBlockedError
       );
-      assert.equal(realDb.select().from(invoices).where(eq(invoices.id, 'inv_v1')).all()[0]?.amount, 99000);
+      assert.equal(
+        realDb.select().from(invoices).where(eq(invoices.id, 'inv_v1')).all()[0]?.amount,
+        99000
+      );
 
       const autoDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
         drizzleOperators: { eq, and },

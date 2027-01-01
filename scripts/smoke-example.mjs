@@ -36,7 +36,10 @@ try {
   const call = async (token, url, body) => {
     const res = await fetch(base + url, {
       method: body ? 'POST' : 'GET',
-      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json' },
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        'content-type': 'application/json',
+      },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
     return [res.status, await res.json()];
@@ -46,7 +49,10 @@ try {
   assert.equal((await call('token-acme', '/invoices/inv_g'))[0], 404);
   assert.equal((await call(undefined, '/invoices'))[0], 401);
   const spoof = { id: 'x', tenantId: 'globex', title: 'spoof' };
-  assert.deepEqual(await call('token-acme', '/invoices', spoof), [403, { error: 'CROSS_TENANT_SPOOF' }]);
+  assert.deepEqual(await call('token-acme', '/invoices', spoof), [
+    403,
+    { error: 'CROSS_TENANT_SPOOF' },
+  ]);
   const [status, created] = await call('token-acme', '/invoices', { id: 'new', title: 'New' });
   assert.deepEqual([status, created.tenantId], [201, 'acme']);
   assert.equal((await call('token-globex', '/invoices'))[1].length, 1);

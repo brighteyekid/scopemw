@@ -6,7 +6,6 @@ import { performance } from 'node:perf_hooks';
 import { getScopeContext, ScopeError, scopePrisma, withTenant } from '../src/index.js';
 import type { PrismaLikeClient, ViolationEvent } from '../src/types.js';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 const dir = path.resolve('node_modules/.scopemw');
 const file = path.join(dir, 'bench.db');
@@ -15,7 +14,8 @@ const { PrismaClient } = createRequire(import.meta.url)(path.join(dir, 'sqlite')
 const raw: Any = new PrismaClient({ datasources: { db: { url: `file:${file}` } } });
 
 async function seed(): Promise<void> {
-  for (const m of ['payment', 'invoice', 'customer', 'project', 'plan', 'tenant']) await raw[m].deleteMany();
+  for (const m of ['payment', 'invoice', 'customer', 'project', 'plan', 'tenant'])
+    await raw[m].deleteMany();
   await raw.customer.createMany({
     data: [
       { id: 'ca', tenantId: 'attacker', name: 'own' },
@@ -56,17 +56,60 @@ function applyNaiveExtension(client: Any): Any {
 const asAttacker = <T>(fn: () => T): T => withTenant('attacker', fn);
 const VECTORS: ReadonlyArray<[string, (db: Any) => Promise<unknown>]> = [
   ['Missing `where` on `findMany()`', (db) => asAttacker(() => db.invoice.findMany())],
-  ['`OR` clause smuggling', (db) => asAttacker(() => db.invoice.findMany({ where: { OR: [{ isPublic: true }, { id: 'ix' }] } }))],
-  ['Explicit spoof (`tenantId: "victim"`)', (db) => asAttacker(() => db.invoice.findMany({ where: { tenantId: 'victim' } }))],
-  ['`NOT: { tenantId: "attacker" }`', (db) => asAttacker(() => db.invoice.findMany({ where: { NOT: { tenantId: 'attacker' } } }))],
-  ['Nested to-many `include`', (db) => asAttacker(() => db.customer.findMany({ include: { invoices: true } }))],
-  ['`findUnique` by a foreign ID', (db) => asAttacker(() => db.invoice.findUnique({ where: { id: 'iv' }, select: { id: true, pii: true } }))],
-  ['`update` by a foreign ID', (db) => asAttacker(() => db.invoice.update({ where: { id: 'iv' }, data: { amount: 1 } }))],
-  ['Tenant reassignment (`{ set }`)', (db) => asAttacker(() => db.invoice.update({ where: { id: 'ia' }, data: { tenantId: { set: 'victim' } } }))],
-  ['`create` with a foreign `tenantId`', (db) => asAttacker(() => db.invoice.create({ data: { id: 'new', tenantId: 'victim' } }))],
+  [
+    '`OR` clause smuggling',
+    (db) =>
+      asAttacker(() => db.invoice.findMany({ where: { OR: [{ isPublic: true }, { id: 'ix' }] } })),
+  ],
+  [
+    'Explicit spoof (`tenantId: "victim"`)',
+    (db) => asAttacker(() => db.invoice.findMany({ where: { tenantId: 'victim' } })),
+  ],
+  [
+    '`NOT: { tenantId: "attacker" }`',
+    (db) => asAttacker(() => db.invoice.findMany({ where: { NOT: { tenantId: 'attacker' } } })),
+  ],
+  [
+    'Nested to-many `include`',
+    (db) => asAttacker(() => db.customer.findMany({ include: { invoices: true } })),
+  ],
+  [
+    '`findUnique` by a foreign ID',
+    (db) =>
+      asAttacker(() =>
+        db.invoice.findUnique({ where: { id: 'iv' }, select: { id: true, pii: true } })
+      ),
+  ],
+  [
+    '`update` by a foreign ID',
+    (db) => asAttacker(() => db.invoice.update({ where: { id: 'iv' }, data: { amount: 1 } })),
+  ],
+  [
+    'Tenant reassignment (`{ set }`)',
+    (db) =>
+      asAttacker(() =>
+        db.invoice.update({ where: { id: 'ia' }, data: { tenantId: { set: 'victim' } } })
+      ),
+  ],
+  [
+    '`create` with a foreign `tenantId`',
+    (db) => asAttacker(() => db.invoice.create({ data: { id: 'new', tenantId: 'victim' } })),
+  ],
   ['No tenant context (background job)', (db) => db.invoice.findMany()],
-  ['Raw SQL (`$queryRawUnsafe`)', (db) => asAttacker(() => db.$queryRawUnsafe('SELECT id, pii FROM Invoice'))],
-  ['Nested to-one without `tenantId` (corrupt FK)', (db) => asAttacker(() => db.invoice.findMany({ where: { id: 'ib' }, select: { id: true, customer: { select: { name: true } } } }))],
+  [
+    'Raw SQL (`$queryRawUnsafe`)',
+    (db) => asAttacker(() => db.$queryRawUnsafe('SELECT id, pii FROM Invoice')),
+  ],
+  [
+    'Nested to-one without `tenantId` (corrupt FK)',
+    (db) =>
+      asAttacker(() =>
+        db.invoice.findMany({
+          where: { id: 'ib' },
+          select: { id: true, customer: { select: { name: true } } },
+        })
+      ),
+  ],
 ];
 
 type Outcome = 'BLOCKED' | 'LEAKED';
@@ -120,7 +163,9 @@ async function main(): Promise<void> {
   const blocked = { raw: 0, naive: 0, enforce: 0 };
 
   console.log('\n### Attack matrix (real Prisma Client + SQLite)\n');
-  console.log('| # | Attack | Plain Prisma | Naive `$extends` | `scopemw` (enforce) | `scopemw` (shadow) |');
+  console.log(
+    '| # | Attack | Plain Prisma | Naive `$extends` | `scopemw` (enforce) | `scopemw` (shadow) |'
+  );
   console.log('| ---: | :--- | :--- | :--- | :--- | :--- |');
   for (const [i, [name, run]] of VECTORS.entries()) {
     const row: string[] = [];
@@ -134,7 +179,9 @@ async function main(): Promise<void> {
     row.push(violations.length > 0 ? 'REPORTED' : 'NOT REPORTED');
     console.log(`| ${i + 1} | ${name} | ${row.join(' | ')} |`);
   }
-  console.log(`| | **Blocked** | **${blocked.raw}/12** | **${blocked.naive}/12** | **${blocked.enforce}/12** | |`);
+  console.log(
+    `| | **Blocked** | **${blocked.raw}/12** | **${blocked.naive}/12** | **${blocked.enforce}/12** | |`
+  );
   await raw.$disconnect();
 
   // Hooks only, no database: what the guard itself costs
@@ -142,7 +189,12 @@ async function main(): Promise<void> {
     $extends: (ext: Any) => ({
       invoice: {
         findMany: (args: Record<string, unknown>) =>
-          ext.query.$allModels.$allOperations({ model: 'Invoice', operation: 'findMany', args, query: async () => [] }),
+          ext.query.$allModels.$allOperations({
+            model: 'Invoice',
+            operation: 'findMany',
+            args,
+            query: async () => [],
+          }),
       },
     }),
   };

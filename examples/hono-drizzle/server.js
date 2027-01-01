@@ -33,7 +33,10 @@ app.use(honoScopeMiddleware({ resolveTenant }));
 // No handler mentions the tenant: scopemw adds it to every query.
 app.get('/invoices', async (c) => c.json(await db.select().from(invoices)));
 app.get('/invoices/:id', async (c) => {
-  const [invoice] = await db.select().from(invoices).where(eq(invoices.id, c.req.param('id')));
+  const [invoice] = await db
+    .select()
+    .from(invoices)
+    .where(eq(invoices.id, c.req.param('id')));
   return invoice ? c.json(invoice) : c.json({ error: 'Not found' }, 404);
 });
 app.post('/invoices', async (c) => {

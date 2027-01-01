@@ -117,7 +117,9 @@ function isAtomicInstance(value: object): boolean {
   return (
     typeof v.toFixed === 'function' ||
     typeof v._getName === 'function' ||
-    (typeof v.modelName === 'string' && typeof v.typeName === 'string' && typeof v.name === 'string') ||
+    (typeof v.modelName === 'string' &&
+      typeof v.typeName === 'string' &&
+      typeof v.name === 'string') ||
     value.constructor?.name === 'Skip'
   );
 }
@@ -204,7 +206,8 @@ function raise(
     stack: new Error().stack,
   });
   if (mode === 'enforce') {
-    const ErrorClass = code === 'MISSING_CONTEXT' ? MissingScopeContextError : CrossTenantSpoofError;
+    const ErrorClass =
+      code === 'MISSING_CONTEXT' ? MissingScopeContextError : CrossTenantSpoofError;
     throw new ErrorClass(message, { model, operation, expectedTenantId, attemptedTenantId });
   }
 }
@@ -311,7 +314,9 @@ export function resolveScopeConfig(
     ...(config.tenantRelation !== undefined ? { tenantRelation: config.tenantRelation } : {}),
     foreignKeyMap: normalizedFks,
     strictForeignKeys: config.strictForeignKeys ?? false,
-    ...(config.allowedScalarIdFields ? { allowedScalarIdFields: new Set(config.allowedScalarIdFields) } : {}),
+    ...(config.allowedScalarIdFields
+      ? { allowedScalarIdFields: new Set(config.allowedScalarIdFields) }
+      : {}),
     mode: config.mode ?? 'enforce',
     modelModes: normalizedModelModes,
     enforceOperations: toNormalizedSet(config.enforceOperations),
@@ -358,7 +363,12 @@ function relationOf(
       : mapped;
   if (rel && config.missingContext && isModelScoped(rel.model, config)) {
     raise(
-      { mode: modeFor(config, rel.model), model: rel.model, operation, onViolation: config.onViolation },
+      {
+        mode: modeFor(config, rel.model),
+        model: rel.model,
+        operation,
+        onViolation: config.onViolation,
+      },
       'MISSING_CONTEXT',
       `Missing context for "${config.tenantField}": ${model ?? 'query'}.${field} reaches scoped model "${rel.model}". Wrap execution in withTenant() or withScope().`
     );
@@ -387,10 +397,9 @@ export function assertBypassAllowed(
   operation?: string
 ): void {
   if (!config.allowBypass) {
-    throw new BypassAuditError(
-      'unsafeBypass() is disabled on this client (allowBypass: false).',
-      { operation }
-    );
+    throw new BypassAuditError('unsafeBypass() is disabled on this client (allowBypass: false).', {
+      operation,
+    });
   }
   if (config.allowedBypassActors && !config.allowedBypassActors.has(meta.actor.toLowerCase())) {
     throw new BypassAuditError(
@@ -564,7 +573,15 @@ export function collectForeignKeyRefs(
       }
 
       if (typeof val === 'object') {
-        if (Array.isArray(val) || k === 'create' || k === 'update' || k === 'upsert' || k === 'data' || k === 'connectOrCreate' || k === 'updateMany') {
+        if (
+          Array.isArray(val) ||
+          k === 'create' ||
+          k === 'update' ||
+          k === 'upsert' ||
+          k === 'data' ||
+          k === 'connectOrCreate' ||
+          k === 'updateMany'
+        ) {
           walk(val, depth + 1);
         } else if (isPlainObject(val)) {
           if (val.create !== undefined) walk(val.create, depth + 1);
@@ -634,7 +651,15 @@ export function findUndeclaredScalarFkFields(
       }
 
       if (typeof val === 'object') {
-        if (Array.isArray(val) || k === 'create' || k === 'update' || k === 'upsert' || k === 'data' || k === 'connectOrCreate' || k === 'updateMany') {
+        if (
+          Array.isArray(val) ||
+          k === 'create' ||
+          k === 'update' ||
+          k === 'upsert' ||
+          k === 'data' ||
+          k === 'connectOrCreate' ||
+          k === 'updateMany'
+        ) {
           walk(val, depth + 1);
         } else if (isPlainObject(val)) {
           if (val.create !== undefined) walk(val.create, depth + 1);
@@ -1044,10 +1069,7 @@ export function guardRelationFiltersInWhere(
  * Strips injected nested fields (such as `['customer', 'tenantId']`) from query results
  * without mutating untouched objects.
  */
-export function stripInjectedPaths<T>(
-  result: T,
-  paths: readonly (readonly string[])[]
-): T {
+export function stripInjectedPaths<T>(result: T, paths: readonly (readonly string[])[]): T {
   if (paths.length === 0 || result === null || result === undefined) {
     return result;
   }
@@ -1308,7 +1330,10 @@ function guardOrderBy(
   }
 }
 
-function extractAssignedTenantValue(raw: unknown): { readonly present: boolean; readonly value: unknown } {
+function extractAssignedTenantValue(raw: unknown): {
+  readonly present: boolean;
+  readonly value: unknown;
+} {
   if (raw === undefined) {
     return { present: false, value: undefined };
   }
@@ -1353,7 +1378,10 @@ function guardNestedWriteOperation(
 ): Record<string, unknown> {
   const maxDepth = options.maxDepth ?? 12;
   const { config, model, secondaryTenantField, secondaryTenantId } = options;
-  const mode = config && model ? modeFor({ ...config, mode: options.mode ?? config.mode }, model) : (options.mode ?? 'enforce');
+  const mode =
+    config && model
+      ? modeFor({ ...config, mode: options.mode ?? config.mode }, model)
+      : (options.mode ?? 'enforce');
   const scoped = rel && config ? isModelScoped(rel.model, config) : true;
   const enforced = scoped && mode === 'enforce';
   const fail = (message: string, attempted?: unknown): void =>
@@ -1462,7 +1490,9 @@ function guardNestedWriteOperation(
       isPlainObject(item)
         ? {
             ...item,
-            ...(enforced || item.where !== undefined ? { where: guardWhere(item.where, false) } : {}),
+            ...(enforced || item.where !== undefined
+              ? { where: guardWhere(item.where, false) }
+              : {}),
             data: updateData(item.data),
           }
         : item
@@ -1474,7 +1504,8 @@ function guardNestedWriteOperation(
     );
   }
   if (out.upsert !== undefined) {
-    const lookedUp = options.lookups && depth === 1 && isPlainObject(out.upsert) && out.upsert.where === undefined;
+    const lookedUp =
+      options.lookups && depth === 1 && isPlainObject(out.upsert) && out.upsert.where === undefined;
     if (toOne && scoped && !lookedUp) {
       // Prisma cannot filter a to-one upsert by tenant (its engine fails on `where` here).
       fail(
@@ -1504,7 +1535,9 @@ function backingRelation(
   config: ResolvedScopeConfig,
   model: string | undefined,
   field: string
-): { readonly name: string; readonly rel: SchemaRelation; readonly targetField: string } | undefined {
+):
+  | { readonly name: string; readonly rel: SchemaRelation; readonly targetField: string }
+  | undefined {
   const relations = config.schema?.relations(model);
   if (!relations) return undefined;
   for (const [name, rel] of relations) {
@@ -1581,11 +1614,19 @@ function processNestedRelationWrites(
         Object.keys(target).length === 1 &&
         target[owner.targetField] === owner.id;
       if (!allowed) {
-        fail(`Relation "${key}" decides the tenant of "${model}"; it may only connect the active tenant.`);
+        fail(
+          `Relation "${key}" decides the tenant of "${model}"; it may only connect the active tenant.`
+        );
       }
       continue;
     }
-    if (rel && known && known.fromFields === undefined && rowScoped && !isModelScoped(rel.model, config)) {
+    if (
+      rel &&
+      known &&
+      known.fromFields === undefined &&
+      rowScoped &&
+      !isModelScoped(rel.model, config)
+    ) {
       if (config.tenantRelation === undefined && owners.length === 0) {
         fail(
           `Cannot tell whether relation "${key}" decides the tenant of "${model}": this Prisma client hides foreign keys. Set tenantRelation in the scopemw config (false if there is none).`
@@ -1594,9 +1635,19 @@ function processNestedRelationWrites(
     }
     if (rel && known && config && !rowScoped && isModelScoped(rel.model, config)) {
       const back = backingRelation(config, rel.model, tenantField);
-      if (back && back.rel.relationName === known.relationName && back.rel.model === model?.toLowerCase()) {
-        if (['create', 'createMany', 'connect', 'connectOrCreate', 'set', 'upsert'].some((v) => v in val)) {
-          fail(`Relation "${key}" would assign "${rel.model}" rows to a tenant; write them directly instead.`);
+      if (
+        back &&
+        back.rel.relationName === known.relationName &&
+        back.rel.model === model?.toLowerCase()
+      ) {
+        if (
+          ['create', 'createMany', 'connect', 'connectOrCreate', 'set', 'upsert'].some(
+            (v) => v in val
+          )
+        ) {
+          fail(
+            `Relation "${key}" would assign "${rel.model}" rows to a tenant; write them directly instead.`
+          );
         }
       }
     }
@@ -1721,7 +1772,8 @@ export function collectSchemaForeignKeys(
     for (const [name, rel] of relations) {
       const from = rel.fromFields ?? [];
       // A key that includes the tenant column is already enforced by the database.
-      const tenantBound = from.includes(config.tenantField) || from.some((f) => f in config.foreignKeyMap);
+      const tenantBound =
+        from.includes(config.tenantField) || from.some((f) => f in config.foreignKeyMap);
       if (from.length > 0 && !tenantBound && isModelScoped(rel.model, config)) {
         const values = from.map((f) => {
           const v = node[f];
@@ -1733,7 +1785,13 @@ export function collectSchemaForeignKeys(
           found.push({
             model: rel.model,
             field: from.join(', '),
-            ...(known ? { target: Object.fromEntries(from.map((_, i) => [rel.toFields?.[i] ?? 'id', values[i]])) } : {}),
+            ...(known
+              ? {
+                  target: Object.fromEntries(
+                    from.map((_, i) => [rel.toFields?.[i] ?? 'id', values[i]])
+                  ),
+                }
+              : {}),
           });
         }
       }

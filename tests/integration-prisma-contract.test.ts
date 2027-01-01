@@ -29,8 +29,20 @@ interface ContractRow {
 function createStrictPrismaContractHarness() {
   const db: Record<string, ContractRow[]> = {
     Invoice: [
-      { id: 'inv_a1', tenantId: 'org_attacker', customerId: 'cust_a1', amount: 500, pii: 'OWN-PII' },
-      { id: 'inv_v1', tenantId: 'org_victim', customerId: 'cust_v1', amount: 90000, pii: 'VICTIM-PII' },
+      {
+        id: 'inv_a1',
+        tenantId: 'org_attacker',
+        customerId: 'cust_a1',
+        amount: 500,
+        pii: 'OWN-PII',
+      },
+      {
+        id: 'inv_v1',
+        tenantId: 'org_victim',
+        customerId: 'cust_v1',
+        amount: 90000,
+        pii: 'VICTIM-PII',
+      },
     ],
     Customer: [
       { id: 'cust_a1', tenantId: 'org_attacker', name: 'Attacker Inc' },
@@ -75,13 +87,21 @@ function createStrictPrismaContractHarness() {
 
     if (op === 'findUnique' || op === 'update' || op === 'delete' || op === 'upsert') {
       if (!where || typeof where.id !== 'string') {
-        throw new Error(`PrismaClientValidationError: ${model}.${op} requires top-level unique key 'id' outside AND.`);
+        throw new Error(
+          `PrismaClientValidationError: ${model}.${op} requires top-level unique key 'id' outside AND.`
+        );
       }
     }
 
     const checkToOneWhere = (map?: Record<string, unknown>) => {
-      if (map?.customer && typeof map.customer === 'object' && 'where' in (map.customer as Record<string, unknown>)) {
-        throw new Error('PrismaClientValidationError: Unknown argument `where` on to-one relation `customer`.');
+      if (
+        map?.customer &&
+        typeof map.customer === 'object' &&
+        'where' in (map.customer as Record<string, unknown>)
+      ) {
+        throw new Error(
+          'PrismaClientValidationError: Unknown argument `where` on to-one relation `customer`.'
+        );
       }
     };
     checkToOneWhere(include);
@@ -92,8 +112,15 @@ function createStrictPrismaContractHarness() {
       const custSpec = include?.customer ?? select?.customer;
       if (custSpec) {
         const found = db.Customer!.find((c) => c.id === row.customerId) ?? null;
-        if (found && typeof custSpec === 'object' && 'select' in (custSpec as Record<string, unknown>)) {
-          base.customer = project(found, (custSpec as Record<string, unknown>).select as Record<string, unknown>);
+        if (
+          found &&
+          typeof custSpec === 'object' &&
+          'select' in (custSpec as Record<string, unknown>)
+        ) {
+          base.customer = project(
+            found,
+            (custSpec as Record<string, unknown>).select as Record<string, unknown>
+          );
         } else {
           base.customer = found ? { ...found } : null;
         }
@@ -101,7 +128,10 @@ function createStrictPrismaContractHarness() {
       return base;
     };
 
-    if (op === 'findMany') return rows.filter((r) => matches(r as unknown as Record<string, unknown>, where)).map(hydrate);
+    if (op === 'findMany')
+      return rows
+        .filter((r) => matches(r as unknown as Record<string, unknown>, where))
+        .map(hydrate);
     if (op === 'findFirst' || op === 'findUnique') {
       const found = rows.find((r) => matches(r as unknown as Record<string, unknown>, where));
       return found ? hydrate(found) : null;
@@ -135,11 +165,13 @@ function createStrictPrismaContractHarness() {
     const modelHook = ext?.query?.$allModels?.$allOperations;
     const rootHook = ext?.query?.$allOperations;
 
-    const opFn = (model: string, op: string) => async (args: Record<string, unknown> = {}) => {
-      trace.push(`${conn}:${model}.${op}`);
-      const exec = async (a: Record<string, unknown>) => runStrict(model, op, a);
-      return modelHook ? modelHook({ model, operation: op, args, query: exec }) : exec(args);
-    };
+    const opFn =
+      (model: string, op: string) =>
+      async (args: Record<string, unknown> = {}) => {
+        trace.push(`${conn}:${model}.${op}`);
+        const exec = async (a: Record<string, unknown>) => runStrict(model, op, a);
+        return modelHook ? modelHook({ model, operation: op, args, query: exec }) : exec(args);
+      };
 
     const delegate = (model: string) => ({
       findMany: opFn(model, 'findMany'),
@@ -160,13 +192,18 @@ function createStrictPrismaContractHarness() {
           trace.push(`${conn}:set_config(${String(setting)}=${String(val)})`);
           return 1;
         };
-        return rootHook ? rootHook({ operation: '$executeRaw', args: { strings, setting, val }, query: exec }) : exec();
+        return rootHook
+          ? rootHook({ operation: '$executeRaw', args: { strings, setting, val }, query: exec })
+          : exec();
       },
       $queryRawUnsafe: async (sql: string) => {
         const exec = async () => db.Invoice;
-        return rootHook ? rootHook({ operation: '$queryRawUnsafe', args: { sql }, query: exec }) : exec();
+        return rootHook
+          ? rootHook({ operation: '$queryRawUnsafe', args: { sql }, query: exec })
+          : exec();
       },
-      $transaction: (async (fn: (tx: PrismaLikeClient) => Promise<unknown>) => fn(make(ext, 'tx_1'))) as PrismaLikeClient['$transaction'],
+      $transaction: (async (fn: (tx: PrismaLikeClient) => Promise<unknown>) =>
+        fn(make(ext, 'tx_1'))) as PrismaLikeClient['$transaction'],
       $extends: (e: Record<string, unknown>) => make(e, conn),
     };
   }
@@ -193,7 +230,10 @@ describe('Strict Prisma v5/v6/v7 Runtime Contract Tests', () => {
 
     // 2. update + upsert + delete all pass strict top-level id validation
     await withTenant('org_attacker', async () => {
-      const upd = (await guarded.invoice.update({ where: { id: 'inv_a1' }, data: { amount: 777 } })) as ContractRow;
+      const upd = (await guarded.invoice.update({
+        where: { id: 'inv_a1' },
+        data: { amount: 777 },
+      })) as ContractRow;
       assert.equal(upd.amount, 777);
 
       const ups = (await guarded.invoice.upsert({

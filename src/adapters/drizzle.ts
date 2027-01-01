@@ -41,7 +41,14 @@ import type {
   ViolationEvent,
 } from '../types.js';
 
-export { getScopeContext, requireTenantId, unsafeBypass, unsafeSwitchTenant, withScope, withTenant };
+export {
+  getScopeContext,
+  requireTenantId,
+  unsafeBypass,
+  unsafeSwitchTenant,
+  withScope,
+  withTenant,
+};
 export type { DrizzleOperators, DrizzleScopeConfig };
 
 const SELECT_METHODS = new Set(['select', 'selectDistinct', 'selectDistinctOn']);
@@ -57,7 +64,9 @@ const RAW_SUBQUERY_RE = /\b(select|table|union|intersect|except)\b|--|\/\*|;/i;
 const DRIZZLE_NAME_SYM = Symbol.for('drizzle:Name');
 const DRIZZLE_ORIGINAL_NAME_SYM = Symbol.for('drizzle:OriginalName');
 const DRIZZLE_VIEW_SYM = Symbol.for('drizzle:ViewBaseConfig');
-const DRIZZLE_INLINE_FK_SYMS = ['Pg', 'SQLite', 'MySql', 'SingleStore'].map((d) => Symbol.for(`drizzle:${d}InlineForeignKeys`));
+const DRIZZLE_INLINE_FK_SYMS = ['Pg', 'SQLite', 'MySql', 'SingleStore'].map((d) =>
+  Symbol.for(`drizzle:${d}InlineForeignKeys`)
+);
 const DRIZZLE_KIND_SYM = Symbol.for('drizzle:entityKind');
 const DRIZZLE_EXTRA_CONFIG_SYM = Symbol.for('drizzle:ExtraConfigBuilder');
 const DRIZZLE_EXTRA_COLUMNS_SYM = Symbol.for('drizzle:ExtraConfigColumns');
@@ -91,9 +100,9 @@ function tryAutoResolveDrizzleOperators(): DrizzleModule | undefined {
     typeof process.cwd === 'function'
   ) {
     try {
-      cachedAutoOps = readDrizzleModule(
-        createRequire(join(process.cwd(), 'package.json'))('drizzle-orm')
-      ) ?? null;
+      cachedAutoOps =
+        readDrizzleModule(createRequire(join(process.cwd(), 'package.json'))('drizzle-orm')) ??
+        null;
     } catch {
       // Host runtime does not expose CJS require for drizzle-orm (e.g., Edge/bundler)
     }
@@ -127,38 +136,56 @@ function isSqlNode(value: unknown): value is { queryChunks: unknown[] } {
 
 interface DrizzleForeignKey {
   /** Row keys and target columns, pairwise. */
-  readonly pairs: ReadonlyArray<{ readonly key: string; readonly column: unknown; readonly target: unknown }>;
+  readonly pairs: ReadonlyArray<{
+    readonly key: string;
+    readonly column: unknown;
+    readonly target: unknown;
+  }>;
   readonly table: unknown;
 }
 
 /** Foreign keys declared with `.references()`, `foreignKey()` or `relations()`. */
 function foreignKeysOf(table: unknown, schema: unknown): DrizzleForeignKey[] {
   const t = table as Dict;
-  const extra = typeof t[DRIZZLE_EXTRA_CONFIG_SYM] === 'function'
-    ? (t[DRIZZLE_EXTRA_CONFIG_SYM] as AnyFn)(t[DRIZZLE_EXTRA_COLUMNS_SYM] ?? t)
-    : undefined;
+  const extra =
+    typeof t[DRIZZLE_EXTRA_CONFIG_SYM] === 'function'
+      ? (t[DRIZZLE_EXTRA_CONFIG_SYM] as AnyFn)(t[DRIZZLE_EXTRA_COLUMNS_SYM] ?? t)
+      : undefined;
   const declared = [
     ...DRIZZLE_INLINE_FK_SYMS.flatMap((s) => (Array.isArray(t[s]) ? (t[s] as unknown[]) : [])),
     ...(extra && typeof extra === 'object' ? Object.values(extra).flat() : []),
-  ] as Array<{ reference?: () => { columns: unknown[]; foreignColumns: unknown[]; foreignTable?: unknown } } | undefined>;
+  ] as Array<
+    | {
+        reference?: () => { columns: unknown[]; foreignColumns: unknown[]; foreignTable?: unknown };
+      }
+    | undefined
+  >;
   const links = declared.flatMap((fk) => {
     if (typeof fk?.reference !== 'function') return [];
     const ref = fk.reference();
     return [{ from: ref.columns, to: ref.foreignColumns }];
   });
   const name = getDrizzleTableName(table);
-  for (const entry of Object.values((schema ?? {}) as Record<string, { dbName?: string; relations?: Dict } | undefined>)) {
+  for (const entry of Object.values(
+    (schema ?? {}) as Record<string, { dbName?: string; relations?: Dict } | undefined>
+  )) {
     if (!entry || entry.dbName !== name) continue;
     for (const rel of Object.values(entry.relations ?? {})) {
-      const config = (rel as { config?: { fields?: unknown[]; references?: unknown[] } } | undefined)?.config;
-      if (config?.fields && config.references) links.push({ from: config.fields, to: config.references });
+      const config = (
+        rel as { config?: { fields?: unknown[]; references?: unknown[] } } | undefined
+      )?.config;
+      if (config?.fields && config.references)
+        links.push({ from: config.fields, to: config.references });
     }
   }
   const keys = Object.keys(t);
   return links.map(({ from, to }) => ({
     table: (to[0] as Dict).table,
     pairs: from.map((column, i) => ({
-      key: keys.find((k) => t[k] === column || (t[k] as Dict | undefined)?.name === (column as Dict).name) ?? '',
+      key:
+        keys.find(
+          (k) => t[k] === column || (t[k] as Dict | undefined)?.name === (column as Dict).name
+        ) ?? '',
       column,
       target: to[i],
     })),
@@ -467,7 +494,10 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
         message: 'Missing tenant context for db.scoped(table). Wrap execution in withTenant().',
       });
       if (opConfig.mode === 'enforce') {
-        throw new MissingScopeContextError(event.message, { model: tableName, operation: 'scoped' });
+        throw new MissingScopeContextError(event.message, {
+          model: tableName,
+          operation: 'scoped',
+        });
       }
     } else {
       enforceSecondaryIfRequired(ctx, opConfig, 'scoped');
@@ -475,7 +505,8 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
 
     const tenantId = ctx?.tenantId ?? '';
     const secondaryId = ctx?.secondaryTenantId;
-    const actor = ctx && !ctx.bypass ? resolveActorScope(tableName, opConfig, ctx, 'scoped') : undefined;
+    const actor =
+      ctx && !ctx.bypass ? resolveActorScope(tableName, opConfig, ctx, 'scoped') : undefined;
 
     return {
       table,
@@ -598,7 +629,8 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
     if (code === 'RAW_QUERY_BLOCKED') {
       throw new RawQueryBlockedError(operation, message, { model, expectedTenantId });
     }
-    const ErrorClass = code === 'MISSING_CONTEXT' ? MissingScopeContextError : CrossTenantSpoofError;
+    const ErrorClass =
+      code === 'MISSING_CONTEXT' ? MissingScopeContextError : CrossTenantSpoofError;
     throw new ErrorClass(message, { model, operation, expectedTenantId });
   };
 
@@ -629,19 +661,29 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
     const boundTo = guardedQueries.get(node);
     if (boundTo !== undefined) {
       if (boundTo !== scopeKey(getScopeContext())) {
-        violate(resolved, 'CROSS_TENANT_SPOOF', operation, 'Subquery was built for a different tenant scope.');
+        violate(
+          resolved,
+          'CROSS_TENANT_SPOOF',
+          operation,
+          'Subquery was built for a different tenant scope.'
+        );
       }
       return '?';
     }
     const n = node as Dict;
     if (isSqlNode(node)) return node.queryChunks.map((c) => inspectSql(c, operation)).join('');
     if (Array.isArray(node)) return `(${node.map((c) => inspectSql(c, operation)).join(',')})`;
-    if (Array.isArray(n.value) && n.value.every((v) => typeof v === 'string') && !('encoder' in n)) {
+    if (
+      Array.isArray(n.value) &&
+      n.value.every((v) => typeof v === 'string') &&
+      !('encoder' in n)
+    ) {
       return n.value.join('');
     }
     if ('fieldAlias' in n && 'sql' in n) return inspectSql(n.sql, operation);
     if ('encoder' in n && 'value' in n) return inspectSql(n.value, operation);
-    if ((n.constructor as unknown as Dict | undefined)?.[DRIZZLE_KIND_SYM] === 'Placeholder') return '?';
+    if ((n.constructor as unknown as Dict | undefined)?.[DRIZZLE_KIND_SYM] === 'Placeholder')
+      return '?';
     const isColumnOrTable = 'columnType' in n || getDrizzleTableName(n) !== undefined;
     if (!isColumnOrTable && typeof n.getSQL === 'function') {
       violate(
@@ -694,7 +736,11 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
     };
   };
 
-  const scopeTable = (table: unknown, operation: string, ctx: TenantContext | undefined): TableScope => {
+  const scopeTable = (
+    table: unknown,
+    operation: string,
+    ctx: TenantContext | undefined
+  ): TableScope => {
     if (table !== null && typeof table === 'object' && guardedQueries.has(table)) {
       inspectSql(table, operation);
       return { config: resolved, name: undefined, scoped: false };
@@ -863,14 +909,19 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
    * Replaces raw foreign keys with `nullif(value, <the same value if it belongs to someone else>)`, so the
    * check runs inside the write itself: no extra query, and it works in batches and prepared statements.
    */
-  const verifyForeignKeys = (row: Record<string, unknown>, state: BuilderState, operation: string): Record<string, unknown> => {
+  const verifyForeignKeys = (
+    row: Record<string, unknown>,
+    state: BuilderState,
+    operation: string
+  ): Record<string, unknown> => {
     const { config, name } = state.scope!;
     const ctx = state.ctx!;
     const out = { ...row };
     for (const fk of scopedForeignKeys(state.table)) {
       const values = fk.pairs.map((p) => row[p.key]);
       if (values.every((v) => v === undefined) || values.includes(null)) continue;
-      const sql = (operators as DrizzleModule | undefined)?.sql ?? tryAutoResolveDrizzleOperators()?.sql;
+      const sql =
+        (operators as DrizzleModule | undefined)?.sql ?? tryAutoResolveDrizzleOperators()?.sql;
       if (!operators || !sql || values.includes(undefined)) {
         violate(
           config,
@@ -883,17 +934,31 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
       }
       const target = getDrizzleTableName(fk.table);
       const actor = resolveActorScope(target, config, ctx, operation);
-      const own = buildTableTenantCond(fk.table, config, operators, ctx.tenantId, ctx.secondaryTenantId, actor?.field, actor?.id);
+      const own = buildTableTenantCond(
+        fk.table,
+        config,
+        operators,
+        ctx.tenantId,
+        ctx.secondaryTenantId,
+        actor?.field,
+        actor?.id
+      );
       const match = operators.and(...fk.pairs.map((p, i) => operators.eq(p.target, values[i])));
       const first = fk.pairs[0]!;
       // The derived table lets MySQL read the table it is writing to (self-references).
       const value = isSqlNode(values[0]) ? values[0] : sql.param(values[0], first.column);
-      out[first.key] = sql`nullif(${value}, (select k from (select ${first.target} as k from ${fk.table} where ${match} and (${own}) is not true limit 1) as scopemw_fk))`;
+      out[first.key] =
+        sql`nullif(${value}, (select k from (select ${first.target} as k from ${fk.table} where ${match} and (${own}) is not true limit 1) as scopemw_fk))`;
     }
     return out;
   };
 
-  const guardedRows = (payload: unknown, state: BuilderState, operation: string, creates: boolean): unknown => {
+  const guardedRows = (
+    payload: unknown,
+    state: BuilderState,
+    operation: string,
+    creates: boolean
+  ): unknown => {
     const scope = state.scope!;
     const config = resolveOpConfig(scope.name, resolved, operation);
     let rows = payload;
@@ -923,10 +988,12 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
       );
     }
     for (const row of Array.isArray(rows) ? rows : [rows]) {
-      if (isPlainObject(row)) for (const value of Object.values(row)) assertSafeSql(value, operation);
+      if (isPlainObject(row))
+        for (const value of Object.values(row)) assertSafeSql(value, operation);
     }
     if (scope.scoped && state.ctx?.tenantId && config.mode === 'enforce') {
-      const verify = (row: unknown): unknown => (isPlainObject(row) ? verifyForeignKeys(row, state, operation) : row);
+      const verify = (row: unknown): unknown =>
+        isPlainObject(row) ? verifyForeignKeys(row, state, operation) : row;
       return Array.isArray(rows) ? rows.map(verify) : verify(rows);
     }
     return rows;
@@ -987,15 +1054,19 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
         guardedQueries.set(next, scopeKey(state.ctx));
         return next;
       }
-      const isBuilder = ['then', 'from', 'where', 'set', 'values'].some((k) => typeof n[k] === 'function');
+      const isBuilder = ['then', 'from', 'where', 'set', 'values'].some(
+        (k) => typeof n[k] === 'function'
+      );
       return isBuilder ? wrapBuilder(next, state) : next;
     };
 
     const proxy: unknown = new Proxy(builder as Dict, {
       get(target, prop, receiver) {
         const val = Reflect.get(target, prop, target);
-        if (typeof val !== 'function' || typeof prop !== 'string' || prop === 'constructor') return val;
-        const call = (...args: unknown[]): unknown => wrapResult(target, receiver, val.apply(target, args));
+        if (typeof val !== 'function' || typeof prop !== 'string' || prop === 'constructor')
+          return val;
+        const call = (...args: unknown[]): unknown =>
+          wrapResult(target, receiver, val.apply(target, args));
 
         if (prop === 'then') {
           return (onFulfilled?: AnyFn, onRejected?: AnyFn) =>
@@ -1041,7 +1112,8 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
           }
         }
         if (prop === 'onConflictDoUpdate') {
-          return (conflict: unknown, ...rest: unknown[]) => call(guardedConflict(conflict, state), ...rest);
+          return (conflict: unknown, ...rest: unknown[]) =>
+            call(guardedConflict(conflict, state), ...rest);
         }
         if (prop === 'onDuplicateKeyUpdate') {
           return (...args: unknown[]) => {
@@ -1118,7 +1190,9 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
       const user = typeof userWhere === 'function' ? userWhere(fields, ops) : userWhere;
       assertSafeSql(user, state.operation);
       const firstColumn = Object.values(fields ?? {})[0] as { table?: unknown } | undefined;
-      const scope = isRoot ? state.scope! : scopeTable(columnsTable(fields, firstColumn?.table), path, state.ctx);
+      const scope = isRoot
+        ? state.scope!
+        : scopeTable(columnsTable(fields, firstColumn?.table), path, state.ctx);
       if (!scope.scoped || scope.config.mode !== 'enforce') return user;
       const cond = buildTableTenantCond(
         fields,
@@ -1139,7 +1213,9 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
     if (isPlainObject(args.with)) {
       const nested: Record<string, unknown> = {};
       for (const [rel, value] of Object.entries(args.with)) {
-        nested[rel] = value ? guardRelationalArgs(value, `${path}.${rel}`, undefined, state) : value;
+        nested[rel] = value
+          ? guardRelationalArgs(value, `${path}.${rel}`, undefined, state)
+          : value;
       }
       args.with = nested;
     }
@@ -1155,12 +1231,20 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
         return new Proxy(delegate, {
           get(target, method) {
             const fn = Reflect.get(target, method, target);
-            if (typeof fn !== 'function' || (method !== 'findMany' && method !== 'findFirst')) return fn;
+            if (typeof fn !== 'function' || (method !== 'findMany' && method !== 'findFirst'))
+              return fn;
             return (...args: unknown[]) => {
               const operation = `query.${name}.${method}`;
               if (bypassed(operation)) return fn.apply(target, args);
               const ctx = getScopeContext();
-              const scope = scopeRelationalRoot(target.table, name, operation, method, ctx, args[0]);
+              const scope = scopeRelationalRoot(
+                target.table,
+                name,
+                operation,
+                method,
+                ctx,
+                args[0]
+              );
               const state: BuilderState = {
                 kind: 'query',
                 operation,
@@ -1206,7 +1290,12 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
     }
     enforceSecondaryIfRequired(ctx, base, operation);
     checkPolicySync(base, ctx, key, operation, args);
-    return { config: base, name, scoped: true, actor: resolveActorScope(key, base, ctx, operation) };
+    return {
+      config: base,
+      name,
+      scoped: true,
+      actor: resolveActorScope(key, base, ctx, operation),
+    };
   };
 
   const wrapRelationalResult = (result: unknown, state: BuilderState): unknown => {
@@ -1215,7 +1304,11 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
       return verifyRows(rows, state);
     };
     if (result instanceof Promise) return result.then(settle);
-    if (result === null || typeof result !== 'object' || typeof (result as Dict).then !== 'function') {
+    if (
+      result === null ||
+      typeof result !== 'object' ||
+      typeof (result as Dict).then !== 'function'
+    ) {
       return settle(result);
     }
     return wrapBuilder(result, state);
@@ -1310,7 +1403,11 @@ export function createScopedDrizzle<T extends DrizzleLikeDb>(
           }
           if (prop === '$count') {
             const scope = scopeTable(args[0], prop, ctx);
-            const counted = call(args[0], withCondition(args[1], scope.cond, prop), ...args.slice(2));
+            const counted = call(
+              args[0],
+              withCondition(args[1], scope.cond, prop),
+              ...args.slice(2)
+            );
             guardedQueries.set(counted as object, scopeKey(ctx));
             return counted;
           }
@@ -1368,7 +1465,10 @@ export async function createScopedDrizzleAsync<T extends DrizzleLikeDb>(
       // Fall back to fail-closed mode when drizzle-orm is not resolvable
     }
   }
-  return createScopedDrizzle(db, resolvedOps ? { ...config, drizzleOperators: resolvedOps } : config);
+  return createScopedDrizzle(
+    db,
+    resolvedOps ? { ...config, drizzleOperators: resolvedOps } : config
+  );
 }
 
 export type SqlTagFunction = (strings: TemplateStringsArray, ...values: unknown[]) => unknown;
@@ -1381,15 +1481,12 @@ export interface DrizzleRlsOptions {
   readonly driver?: 'drizzle' | 'pg';
 }
 
-function buildRlsPayload(
-  settingName: string,
-  value: string,
-  options: DrizzleRlsOptions
-): unknown {
+function buildRlsPayload(settingName: string, value: string, options: DrizzleRlsOptions): unknown {
   if (options.buildSetConfigQuery) {
     return options.buildSetConfigQuery(settingName, value);
   }
-  const sqlTag = options.sqlTag ?? (options.driver === 'pg' ? undefined : tryAutoResolveDrizzleOperators()?.sql);
+  const sqlTag =
+    options.sqlTag ?? (options.driver === 'pg' ? undefined : tryAutoResolveDrizzleOperators()?.sql);
   if (sqlTag) {
     const template = Object.assign(['SELECT set_config(', ', ', ', true)'], {
       raw: ['SELECT set_config(', ', ', ', true)'],

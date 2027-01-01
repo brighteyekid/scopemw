@@ -116,10 +116,17 @@ describe('Drizzle adapter & Postgres RLS', () => {
         tenantId: 'org_a',
       });
 
-      assert.throws(() => invoices.insert({ amount: 250, tenantId: 'org_victim' }), CrossTenantSpoofError);
+      assert.throws(
+        () => invoices.insert({ amount: 250, tenantId: 'org_victim' }),
+        CrossTenantSpoofError
+      );
 
       assert.throws(
-        () => invoices.assertRows([{ id: '1', tenantId: 'org_a' }, { id: '2', tenantId: 'org_victim' }]),
+        () =>
+          invoices.assertRows([
+            { id: '1', tenantId: 'org_a' },
+            { id: '2', tenantId: 'org_victim' },
+          ]),
         OwnershipMismatchError
       );
     });
@@ -159,9 +166,19 @@ describe('Drizzle adapter & Postgres RLS', () => {
     );
 
     // Built-in settings such as `role` would change privileges instead of carrying a tenant
-    for (const settingName of ['role', 'search_path', 'app.a.b', 'app.', '.tenant', 'app.tenant\n']) {
+    for (const settingName of [
+      'role',
+      'search_path',
+      'app.a.b',
+      'app.',
+      '.tenant',
+      'app.tenant\n',
+    ]) {
       await assert.rejects(
-        () => withTenant('org_a', () => withDrizzleRls(raw, async () => 'nope', { settingName, driver: 'pg' })),
+        () =>
+          withTenant('org_a', () =>
+            withDrizzleRls(raw, async () => 'nope', { settingName, driver: 'pg' })
+          ),
         /Invalid PostgreSQL RLS setting name/,
         settingName
       );
@@ -171,7 +188,10 @@ describe('Drizzle adapter & Postgres RLS', () => {
     await assert.rejects(
       () =>
         withTenant('org_a', () =>
-          withDrizzleRls(raw, async () => 'nope', { secondarySettingName: 'app.workspace', driver: 'pg' })
+          withDrizzleRls(raw, async () => 'nope', {
+            secondarySettingName: 'app.workspace',
+            driver: 'pg',
+          })
         ),
       MissingScopeContextError
     );
@@ -238,10 +258,7 @@ describe('Drizzle adapter & Postgres RLS', () => {
           assert.deepEqual(rows, [{ id: '1', tenantId: 'org_rls_99' }]);
 
           // Raw execute inside user callback MUST still be blocked
-          assert.throws(
-            () => tx.execute?.('SELECT * FROM invoices'),
-            RawQueryBlockedError
-          );
+          assert.throws(() => tx.execute?.('SELECT * FROM invoices'), RawQueryBlockedError);
         },
         { sqlTag: mockSqlTag }
       )

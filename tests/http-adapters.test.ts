@@ -120,21 +120,15 @@ describe('HTTP framework adapters', () => {
     });
 
     let inside = '';
-    await mw(
-      { tenant: 'org_hono_9', json: (obj, status) => ({ obj, status }) },
-      async () => {
-        await Promise.resolve();
-        inside = requireTenantId();
-      }
-    );
+    await mw({ tenant: 'org_hono_9', json: (obj, status) => ({ obj, status }) }, async () => {
+      await Promise.resolve();
+      inside = requireTenantId();
+    });
     assert.equal(inside, 'org_hono_9');
 
-    const missingResp = (await mw(
-      { json: (obj, status) => ({ obj, status }) },
-      async () => {
-        throw new Error('should not execute next()');
-      }
-    )) as { obj: Record<string, unknown>; status: number };
+    const missingResp = (await mw({ json: (obj, status) => ({ obj, status }) }, async () => {
+      throw new Error('should not execute next()');
+    })) as { obj: Record<string, unknown>; status: number };
     assert.equal(missingResp.status, 401);
     assert.equal(missingResp.obj.error, 'MISSING_CONTEXT');
   });
@@ -162,20 +156,32 @@ describe('HTTP framework adapters', () => {
       ['number', () => 42],
       ['control character', () => 'org_a\0'],
       ['malformed roles', () => ({ tenantId: 'org_a', roles: 'admin' })],
-      ['throwing resolver', () => { throw new Error('bad token'); }],
+      [
+        'throwing resolver',
+        () => {
+          throw new Error('bad token');
+        },
+      ],
     ];
     for (const [name, resolve] of unusable) {
       for (const isAsync of [false, true]) {
         it(`${name} (${isAsync ? 'async' : 'sync'})`, async () => {
           const resolveTenant = (isAsync ? async () => resolve() : resolve) as () => string;
           const outcome = (start: (pass: () => void, stop: () => void) => void): Promise<string> =>
-            new Promise((done) => start(() => done('handler ran'), () => done('stopped')));
+            new Promise((done) =>
+              start(
+                () => done('handler ran'),
+                () => done('stopped')
+              )
+            );
 
           assert.equal(
             await outcome((pass, stop) => {
               const res = { status: () => res, json: stop };
               try {
-                expressScopeMiddleware({ resolveTenant })({}, res, (err) => (err ? stop() : pass()));
+                expressScopeMiddleware({ resolveTenant })({}, res, (err) =>
+                  err ? stop() : pass()
+                );
               } catch {
                 stop(); // Express forwards synchronous throws to its error handler
               }

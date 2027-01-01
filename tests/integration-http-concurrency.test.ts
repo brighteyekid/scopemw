@@ -20,7 +20,9 @@ const STORE: Record<string, string> = {
   org_beta: 'SECRET_BETA_DATA',
 };
 
-async function runStaggeredTenantWork(reqIndex: number): Promise<{ tenantId: string; secret: string }> {
+async function runStaggeredTenantWork(
+  reqIndex: number
+): Promise<{ tenantId: string; secret: string }> {
   const t0 = requireTenantId();
   await delay(1 + (reqIndex % 10));
   const t1 = requireTenantId();
@@ -217,7 +219,9 @@ describe('HTTP adapters: 100 randomized requests across 10 tenants', () => {
     const seen = [requireTenantId()];
     for (let i = 0; i < 8; i++) {
       await (Math.random() < 0.5 ? delay(Math.random() * 8) : Promise.resolve());
-      await new Promise<void>((resolve) => (Math.random() < 0.5 ? setImmediate(resolve) : queueMicrotask(resolve)));
+      await new Promise<void>((resolve) =>
+        Math.random() < 0.5 ? setImmediate(resolve) : queueMicrotask(resolve)
+      );
       seen.push(requireTenantId());
     }
     return seen;
@@ -272,12 +276,16 @@ describe('HTTP adapters: 100 randomized requests across 10 tenants', () => {
     const app = new Hono();
     app.use(
       honoScopeMiddleware({
-        resolveTenant: (c: any) => resolveTenant({ headers: { 'x-verified-org': c.req.header('x-verified-org') } }),
+        resolveTenant: (c: any) =>
+          resolveTenant({ headers: { 'x-verified-org': c.req.header('x-verified-org') } }),
       }) as never
     );
     app.post('/', async (c) => c.json(await work()));
-    await storm(async (tenant) =>
-      (await (await app.request('/', { method: 'POST', headers: { 'x-verified-org': tenant } })).json()) as string[]
+    await storm(
+      async (tenant) =>
+        (await (
+          await app.request('/', { method: 'POST', headers: { 'x-verified-org': tenant } })
+        ).json()) as string[]
     );
   });
 

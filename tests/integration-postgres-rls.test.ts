@@ -17,7 +17,6 @@ import {
   withTenant,
 } from '../src/index.js';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 const url = process.env.DATABASE_URL;
 const notes = pgTable('rls_notes', {
@@ -57,7 +56,9 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
     pool = new pg.Pool({ connectionString: appUrl.href, max: POOL });
     db = drizzle(pool);
     appUrl.searchParams.set('connection_limit', String(POOL));
-    const { PrismaClient } = createRequire(import.meta.url)(path.resolve('node_modules/.scopemw/postgres')) as Any;
+    const { PrismaClient } = createRequire(import.meta.url)(
+      path.resolve('node_modules/.scopemw/postgres')
+    ) as Any;
     prisma = new PrismaClient({ datasources: { db: { url: appUrl.href } } });
   });
   after(async () => {
@@ -76,16 +77,22 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
     // Visit every pooled connection at once: none may keep a tenant or show a row.
     const clients = await Promise.all(Array.from({ length: POOL }, () => pool.connect()));
     for (const c of clients) {
-      const { rows } = await c.query(`select ${setting} as tenant, (select count(*)::int from rls_notes) as n`);
+      const { rows } = await c.query(
+        `select ${setting} as tenant, (select count(*)::int from rls_notes) as n`
+      );
       c.release();
       assert.ok(!rows[0].tenant, `setting leaked: ${rows[0].tenant}`);
       assert.equal(rows[0].n, 0);
     }
-    await Promise.all(Array.from({ length: POOL * 2 }, async () => assert.equal(await prisma.rlsNote.count(), 0)));
+    await Promise.all(
+      Array.from({ length: POOL * 2 }, async () => assert.equal(await prisma.rlsNote.count(), 0))
+    );
   };
 
   it('the test role is really subject to RLS', async () => {
-    const { rows } = await pool.query('select rolsuper, rolbypassrls from pg_roles where rolname = current_user');
+    const { rows } = await pool.query(
+      'select rolsuper, rolbypassrls from pg_roles where rolname = current_user'
+    );
     assert.deepEqual(rows[0], { rolsuper: false, rolbypassrls: false });
     await noBleed();
   });
@@ -108,15 +115,30 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
           };
           const run = withTenant(tenant, () =>
             i % 4 < 2
-              ? withPrismaRls(c.prisma as Any, async (tx: Any) => {
-                  check(await tx.rlsNote.findMany());
-                  assert.equal((await tx.rlsNote.updateMany({ where: { id: victim }, data: { body: 'PWNED' } })).count, 0);
-                  await tx.rlsNote.create({ data: { id: `n${i}`, tenantId: tenant, body: 'x' } });
-                  if (rollback) throw new Error('rollback');
-                }, { transactionOptions: { maxWait: 20_000, timeout: 20_000 } })
+              ? withPrismaRls(
+                  c.prisma as Any,
+                  async (tx: Any) => {
+                    check(await tx.rlsNote.findMany());
+                    assert.equal(
+                      (
+                        await tx.rlsNote.updateMany({
+                          where: { id: victim },
+                          data: { body: 'PWNED' },
+                        })
+                      ).count,
+                      0
+                    );
+                    await tx.rlsNote.create({ data: { id: `n${i}`, tenantId: tenant, body: 'x' } });
+                    if (rollback) throw new Error('rollback');
+                  },
+                  { transactionOptions: { maxWait: 20_000, timeout: 20_000 } }
+                )
               : withDrizzleRls(c.db, async (tx: Any) => {
                   check(await tx.select().from(notes));
-                  assert.deepEqual(await tx.delete(notes).where(eq(notes.id, victim)).returning(), []);
+                  assert.deepEqual(
+                    await tx.delete(notes).where(eq(notes.id, victim)).returning(),
+                    []
+                  );
                   await tx.insert(notes).values({ id: `n${i}`, tenantId: tenant, body: 'x' });
                   if (rollback) throw new Error('rollback');
                 })
@@ -127,17 +149,24 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
       const { rows } = await admin.query(
         "select tenant_id, count(*)::int n, count(*) filter (where body = 'PWNED')::int p from rls_notes group by 1 order by 1"
       );
-      assert.deepEqual(rows, [{ tenant_id: 'A', n: 27, p: 0 }, { tenant_id: 'V', n: 27, p: 0 }]);
+      assert.deepEqual(rows, [
+        { tenant_id: 'A', n: 27, p: 0 },
+        { tenant_id: 'V', n: 27, p: 0 },
+      ]);
       await noBleed();
     });
   }
 
   it('the database itself rejects writes for another tenant', async () => {
     const row = { id: 'evil', tenantId: 'V', body: 'x' };
-    await assert.rejects(withTenant('A', () => withPrismaRls(prisma, (tx: Any) => tx.rlsNote.create({ data: row }))), /row-level security/);
+    await assert.rejects(
+      withTenant('A', () => withPrismaRls(prisma, (tx: Any) => tx.rlsNote.create({ data: row }))),
+      /row-level security/
+    );
     await assert.rejects(
       withTenant('A', () => withDrizzleRls(db, (tx: Any) => tx.insert(notes).values(row))),
-      (err: Error) => /row-level security/.test(`${err.message} ${(err.cause as Error | undefined)?.message}`)
+      (err: Error) =>
+        /row-level security/.test(`${err.message} ${(err.cause as Error | undefined)?.message}`)
     );
     await noBleed();
   });
@@ -147,19 +176,28 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
     const read = sql`select ${sql.raw(setting)} as t, current_setting('app.workspace', true) as w`;
     await withScope({ tenantId: hostile, secondaryTenantId: 'ws' }, async () => {
       const options = { secondarySettingName: 'app.workspace' };
-      const viaDrizzle = await withDrizzleRls(db, async (tx: Any) => (await tx.execute(read)).rows, options);
-      const viaPrisma = await withPrismaRls(
-        prisma,
-        (tx: Any) => tx.$queryRawUnsafe(`select ${setting} as t, current_setting('app.workspace', true) as w`),
+      const viaDrizzle = await withDrizzleRls(
+        db,
+        async (tx: Any) => (await tx.execute(read)).rows,
         options
       );
-      for (const rows of [viaDrizzle, viaPrisma]) assert.deepEqual({ ...(rows as Any)[0] }, { t: hostile, w: 'ws' });
+      const viaPrisma = await withPrismaRls(
+        prisma,
+        (tx: Any) =>
+          tx.$queryRawUnsafe(`select ${setting} as t, current_setting('app.workspace', true) as w`),
+        options
+      );
+      for (const rows of [viaDrizzle, viaPrisma])
+        assert.deepEqual({ ...(rows as Any)[0] }, { t: hostile, w: 'ws' });
     });
     await noBleed();
   });
 
   it('foreign keys are verified inside the write, with native column types', async () => {
-    const parents = pgTable('fk_parents', { id: integer('id').primaryKey(), tenantId: text('tenant_id').notNull() });
+    const parents = pgTable('fk_parents', {
+      id: integer('id').primaryKey(),
+      tenantId: text('tenant_id').notNull(),
+    });
     const children = pgTable('fk_children', {
       id: uuid('id').primaryKey(),
       tenantId: text('tenant_id').notNull(),
@@ -174,9 +212,19 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
     const scoped = createScopedDrizzle(drizzle(admin) as Any) as Any;
     const id = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
     await withTenant('A', async () => {
-      const rows = await scoped.insert(children).values([{ id: id(1), parentId: 1 }, { id: id(2), parentId: 2 }, { id: id(3) }]).returning();
-      assert.deepEqual(rows.map((row: Any) => row.parentId), [1, null, null]);
-      const [moved] = await scoped.update(children).set({ parentId: 2 }).where(eq(children.id, id(1))).returning();
+      const rows = await scoped
+        .insert(children)
+        .values([{ id: id(1), parentId: 1 }, { id: id(2), parentId: 2 }, { id: id(3) }])
+        .returning();
+      assert.deepEqual(
+        rows.map((row: Any) => row.parentId),
+        [1, null, null]
+      );
+      const [moved] = await scoped
+        .update(children)
+        .set({ parentId: 2 })
+        .where(eq(children.id, id(1)))
+        .returning();
       assert.equal(moved.parentId, null);
       await assert.rejects(async () => scoped.insert(children).values({ id: id(4), parentId: 99 })); // real FK violation
     });
@@ -187,7 +235,10 @@ describe('Real PostgreSQL RLS', { skip: url ? false : 'DATABASE_URL is not set' 
     const found = await withTenant('A', () =>
       withPrismaRls(scopePrisma(prisma) as Any, async (tx: Any) => {
         await assert.rejects(() => tx.$queryRaw`select 1`, RawQueryBlockedError);
-        return [await tx.rlsNote.findUnique({ where: { id: 'A1' } }), await tx.rlsNote.findUnique({ where: { id: 'V1' } })];
+        return [
+          await tx.rlsNote.findUnique({ where: { id: 'A1' } }),
+          await tx.rlsNote.findUnique({ where: { id: 'V1' } }),
+        ];
       })
     );
     assert.equal((found as Any)[0].id, 'A1');

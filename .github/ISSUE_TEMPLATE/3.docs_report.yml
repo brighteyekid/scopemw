@@ -1,0 +1,13 @@
+name: Report a documentation issue
+description: Something in the documentation is wrong, missing or unclear.
+labels: [documentation]
+body:
+  - type: input
+    attributes:
+      label: Which page?
+      placeholder: https://scopemw.vercel.app/docs/prisma
+  - type: textarea
+    attributes:
+      label: What is the problem?
+    validations:
+      required: true

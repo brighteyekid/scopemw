@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
-import { and, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import {
   withTenant,
   withScope,
@@ -52,15 +52,42 @@ function createSqliteR6Fixture() {
     );
   `);
   const realDb = drizzle(sqlite);
-  realDb.insert(r6Customers).values([
-    { id: 'cust_a1', tenantId: 'org_a', name: 'Org A Customer' },
-    { id: 'cust_v1', tenantId: 'org_victim', name: 'Victim Secret Customer' },
-  ]).run();
-  realDb.insert(r6Invoices).values([
-    { id: 'inv_u1', tenantId: 'org_a', userId: 'user_1', customerId: 'cust_a1', amount: 100, pii: 'U1-PII' },
-    { id: 'inv_u2', tenantId: 'org_a', userId: 'user_2', customerId: 'cust_a1', amount: 200, pii: 'U2-PII' },
-    { id: 'inv_v1', tenantId: 'org_victim', userId: 'user_v', customerId: 'cust_v1', amount: 900, pii: 'VICTIM-PII' },
-  ]).run();
+  realDb
+    .insert(r6Customers)
+    .values([
+      { id: 'cust_a1', tenantId: 'org_a', name: 'Org A Customer' },
+      { id: 'cust_v1', tenantId: 'org_victim', name: 'Victim Secret Customer' },
+    ])
+    .run();
+  realDb
+    .insert(r6Invoices)
+    .values([
+      {
+        id: 'inv_u1',
+        tenantId: 'org_a',
+        userId: 'user_1',
+        customerId: 'cust_a1',
+        amount: 100,
+        pii: 'U1-PII',
+      },
+      {
+        id: 'inv_u2',
+        tenantId: 'org_a',
+        userId: 'user_2',
+        customerId: 'cust_a1',
+        amount: 200,
+        pii: 'U2-PII',
+      },
+      {
+        id: 'inv_v1',
+        tenantId: 'org_victim',
+        userId: 'user_v',
+        customerId: 'cust_v1',
+        amount: 900,
+        pii: 'VICTIM-PII',
+      },
+    ])
+    .run();
   return { sqlite, realDb };
 }
 
@@ -87,16 +114,22 @@ function createPrismaR6Mock() {
     $extends(ext: any) {
       const op = ext.query.$allModels.$allOperations;
       const makeModel = (model: string) => ({
-        findMany: (args: any) => op({ model, operation: 'findMany', args, query: async (a: any) => a }),
+        findMany: (args: any) =>
+          op({ model, operation: 'findMany', args, query: async (a: any) => a }),
         findUnique: (args: any) =>
           op({
             model,
             operation: 'findUnique',
             args,
-            query: async (a: any) => ({ id: a.where?.id ?? 'n1', tenantId: 'org_a', userId: 'user_2' }),
+            query: async (a: any) => ({
+              id: a.where?.id ?? 'n1',
+              tenantId: 'org_a',
+              userId: 'user_2',
+            }),
           }),
         create: (args: any) => op({ model, operation: 'create', args, query: async (a: any) => a }),
-        createMany: (args: any) => op({ model, operation: 'createMany', args, query: async (a: any) => a }),
+        createMany: (args: any) =>
+          op({ model, operation: 'createMany', args, query: async (a: any) => a }),
         update: (args: any) => op({ model, operation: 'update', args, query: async (a: any) => a }),
         delete: (args: any) => op({ model, operation: 'delete', args, query: async (a: any) => a }),
       });
@@ -186,25 +219,38 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
 
       withScope({ tenantId: 'org_a', actorId: 'user_1' }, () => {
         const rows = ddb.select().from(r6Invoices).all();
-        assert.deepEqual(rows.map((r) => r.id), ['inv_u1']);
+        assert.deepEqual(
+          rows.map((r) => r.id),
+          ['inv_u1']
+        );
 
         // Insert stamps both tenantId and userId
-        ddb.insert(r6Invoices).values({
-          id: 'inv_u1_new',
-          customerId: 'cust_a1',
-          amount: 55,
-          pii: 'NEW',
-        } as any).run();
+        ddb
+          .insert(r6Invoices)
+          .values({
+            id: 'inv_u1_new',
+            customerId: 'cust_a1',
+            amount: 55,
+            pii: 'NEW',
+          } as any)
+          .run();
       });
 
-      const inserted = realDb.select().from(r6Invoices).where(eq(r6Invoices.id, 'inv_u1_new')).all()[0];
+      const inserted = realDb
+        .select()
+        .from(r6Invoices)
+        .where(eq(r6Invoices.id, 'inv_u1_new'))
+        .all()[0];
       assert.equal(inserted?.tenantId, 'org_a');
       assert.equal(inserted?.userId, 'user_1');
 
       // Admin sees all org_a rows (both user_1 and user_2), never org_victim
       withScope({ tenantId: 'org_a', roles: ['ADMIN'] }, () => {
         const adminRows = ddb.select().from(r6Invoices).all();
-        assert.equal(adminRows.every((r) => r.tenantId === 'org_a'), true);
+        assert.equal(
+          adminRows.every((r) => r.tenantId === 'org_a'),
+          true
+        );
         assert.equal(adminRows.length, 3);
       });
     } finally {
@@ -224,7 +270,8 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
     await withScope({ tenantId: 'org_a', roles: ['viewer'] }, async () => {
       await assert.rejects(
         () => enforceDb.invoice.delete({ where: { id: 'inv_a1' } }),
-        (err: unknown) => err instanceof PolicyDeniedError && err.httpStatus === 403 && err.code === 'POLICY_DENIED'
+        (err: unknown) =>
+          err instanceof PolicyDeniedError && err.httpStatus === 403 && err.code === 'POLICY_DENIED'
       );
       const ok = await enforceDb.invoice.findMany({});
       assert.deepEqual(ok.where, { tenantId: 'org_a' });
@@ -239,7 +286,10 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
     await withTenant('org_a', async () => {
       await shadowDb.invoice.delete({ where: { id: 'inv_a1' } });
     });
-    assert.equal(shadowViolations.some((v) => v.code === 'POLICY_DENIED' && v.mode === 'shadow'), true);
+    assert.equal(
+      shadowViolations.some((v) => v.code === 'POLICY_DENIED' && v.mode === 'shadow'),
+      true
+    );
   });
 
   it('3. Raw FK scalars (foreignKeyMap): Prisma verify (1 batched check) & Prisma/Drizzle reject (0 queries)', async () => {
@@ -307,13 +357,16 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
       withTenant('org_a', () => {
         assert.throws(
           () =>
-            rejectDrizzle.insert(r6Invoices).values({
-              id: 'inv_fk',
-              userId: 'user_1',
-              customerId: 'cust_v1',
-              amount: 1,
-              pii: 'X',
-            } as any).run(),
+            rejectDrizzle
+              .insert(r6Invoices)
+              .values({
+                id: 'inv_fk',
+                userId: 'user_1',
+                customerId: 'cust_v1',
+                amount: 1,
+                pii: 'X',
+              } as any)
+              .run(),
           CrossTenantSpoofError
         );
       });
@@ -355,7 +408,10 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
       withTenant('org_a', () => {
         // invoices enforced -> only org_a rows
         const invRows = ddb.select().from(r6Invoices).all();
-        assert.equal(invRows.every((r) => r.tenantId === 'org_a'), true);
+        assert.equal(
+          invRows.every((r) => r.tenantId === 'org_a'),
+          true
+        );
         // customers shadow -> both rows returned
         const custRows = ddb.select().from(r6Customers).all();
         assert.equal(custRows.length, 2);
@@ -369,22 +425,37 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
     const { sqlite, realDb } = createSqliteR6Fixture();
     try {
       // Zero config: auto-resolves { eq, and } from host drizzle-orm
-      const autoDb = createScopedDrizzle(realDb as unknown as DrizzleLikeDb) as unknown as typeof realDb;
+      const autoDb = createScopedDrizzle(
+        realDb as unknown as DrizzleLikeDb
+      ) as unknown as typeof realDb;
       withTenant('org_a', () => {
-        const partial = autoDb.select({ id: r6Invoices.id, pii: r6Invoices.pii }).from(r6Invoices).all();
+        const partial = autoDb
+          .select({ id: r6Invoices.id, pii: r6Invoices.pii })
+          .from(r6Invoices)
+          .all();
         assert.deepEqual(partial.map((r) => r.id).sort(), ['inv_u1', 'inv_u2']);
 
         autoDb.update(r6Invoices).set({ amount: 777 }).where(eq(r6Invoices.id, 'inv_v1')).run();
-        assert.equal(realDb.select().from(r6Invoices).where(eq(r6Invoices.id, 'inv_v1')).all()[0]?.amount, 900);
+        assert.equal(
+          realDb.select().from(r6Invoices).where(eq(r6Invoices.id, 'inv_v1')).all()[0]?.amount,
+          900
+        );
 
-        autoDb.insert(r6Invoices).values({
-          id: 'inv_v1',
-          userId: 'user_1',
-          customerId: 'cust_a1',
-          amount: 0,
-          pii: 'PWNED',
-        } as any).onConflictDoUpdate({ target: r6Invoices.id, set: { amount: 0 } }).run();
-        assert.equal(realDb.select().from(r6Invoices).where(eq(r6Invoices.id, 'inv_v1')).all()[0]?.amount, 900);
+        autoDb
+          .insert(r6Invoices)
+          .values({
+            id: 'inv_v1',
+            userId: 'user_1',
+            customerId: 'cust_a1',
+            amount: 0,
+            pii: 'PWNED',
+          } as any)
+          .onConflictDoUpdate({ target: r6Invoices.id, set: { amount: 0 } })
+          .run();
+        assert.equal(
+          realDb.select().from(r6Invoices).where(eq(r6Invoices.id, 'inv_v1')).all()[0]?.amount,
+          900
+        );
 
         autoDb.transaction((tx) => {
           tx.delete(r6Invoices).prepare().run();
@@ -392,7 +463,10 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
       });
 
       const remaining = realDb.select().from(r6Invoices).all();
-      assert.deepEqual(remaining.map((r) => r.id), ['inv_v1']);
+      assert.deepEqual(
+        remaining.map((r) => r.id),
+        ['inv_v1']
+      );
 
       // Explicit drizzleOperators: false forces fail-closed RawQueryBlockedError
       const strictNoOps = createScopedDrizzle(realDb as unknown as DrizzleLikeDb, {
@@ -411,9 +485,15 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
     const { sqlite, realDb } = createSqliteR6Fixture();
     try {
       // Deliberately point org_a's invoice to org_victim's customer via raw FK
-      realDb.update(r6Invoices).set({ customerId: 'cust_v1' }).where(eq(r6Invoices.id, 'inv_u1')).run();
+      realDb
+        .update(r6Invoices)
+        .set({ customerId: 'cust_v1' })
+        .where(eq(r6Invoices.id, 'inv_u1'))
+        .run();
 
-      const db = createScopedDrizzle(realDb as unknown as DrizzleLikeDb) as unknown as typeof realDb;
+      const db = createScopedDrizzle(
+        realDb as unknown as DrizzleLikeDb
+      ) as unknown as typeof realDb;
 
       withTenant('org_a', () => {
         const inner = db
@@ -448,7 +528,10 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
             if (typeof opts?.where === 'function') {
               const cond = opts.where(
                 { tenantId: 'col_tenantId', id: 'col_id' },
-                { eq: (c: unknown, v: unknown) => ({ eq: [c, v] }), and: (...a: unknown[]) => ({ and: a }) }
+                {
+                  eq: (c: unknown, v: unknown) => ({ eq: [c, v] }),
+                  and: (...a: unknown[]) => ({ and: a }),
+                }
               );
               if (cond) whereInvoked = true;
             }
@@ -512,6 +595,10 @@ describe('FIX_R6 Limitations & Static Review Regressions', () => {
     });
 
     const spoofs = violations.filter((v) => v.code === 'CROSS_TENANT_SPOOF');
-    assert.equal(spoofs.length, 2, `Expected 2 spoof violations (root + nested), got ${spoofs.length}`);
+    assert.equal(
+      spoofs.length,
+      2,
+      `Expected 2 spoof violations (root + nested), got ${spoofs.length}`
+    );
   });
 });

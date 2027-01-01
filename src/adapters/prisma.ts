@@ -9,7 +9,14 @@ import {
   withTenant,
 } from '../context.js';
 
-export { getScopeContext, requireTenantId, unsafeBypass, unsafeSwitchTenant, withScope, withTenant };
+export {
+  getScopeContext,
+  requireTenantId,
+  unsafeBypass,
+  unsafeSwitchTenant,
+  withScope,
+  withTenant,
+};
 import {
   CrossTenantSpoofError,
   MissingScopeContextError,
@@ -150,8 +157,10 @@ export function createPrismaScopeExtension(
   }
 
   const resolved = resolveScopeConfig(config, readPrismaSchema(client));
-  const hasModeOverrides = Object.keys(resolved.modelModes).length > 0 || Boolean(resolved.enforceOperations?.size);
-  const hasForeignKeys = Object.keys(resolved.foreignKeyMap).length > 0 || resolved.strictForeignKeys;
+  const hasModeOverrides =
+    Object.keys(resolved.modelModes).length > 0 || Boolean(resolved.enforceOperations?.size);
+  const hasForeignKeys =
+    Object.keys(resolved.foreignKeyMap).length > 0 || resolved.strictForeignKeys;
   const notifiedBypasses = new WeakSet<BypassMeta>();
 
   const notifyBypassOnce = (meta: BypassMeta): void => {
@@ -234,7 +243,10 @@ export function createPrismaScopeExtension(
   ): Promise<void> => {
     if (opConfig.strictForeignKeys) {
       const undeclared = findUndeclaredScalarFkFields(payload, opConfig, opConfig.maxDepth).filter(
-        (u) => !detected.some((d) => d.field === u.field && d.target && Object.values(d.target)[0] === u.value)
+        (u) =>
+          !detected.some(
+            (d) => d.field === u.field && d.target && Object.values(d.target)[0] === u.value
+          )
       );
       for (let i = 0; i < undeclared.length; i++) {
         const u = undeclared[i]!;
@@ -301,7 +313,10 @@ export function createPrismaScopeExtension(
       const targetField = group.rule.targetField;
       const delegate = findDelegate(verifyClient, targetModel);
 
-      if (!delegate || (typeof delegate.count !== 'function' && typeof delegate.findMany !== 'function')) {
+      if (
+        !delegate ||
+        (typeof delegate.count !== 'function' && typeof delegate.findMany !== 'function')
+      ) {
         const event = emitViolation(opConfig, {
           code: 'MISSING_CONTEXT',
           model,
@@ -374,18 +389,33 @@ export function createPrismaScopeExtension(
     expectedTenantId: string,
     message: string
   ): void => {
-    const event = emitViolation(cfg, { code: 'CROSS_TENANT_SPOOF', model, operation, expectedTenantId, message });
+    const event = emitViolation(cfg, {
+      code: 'CROSS_TENANT_SPOOF',
+      model,
+      operation,
+      expectedTenantId,
+      message,
+    });
     if (cfg.mode === 'enforce') {
       throw new CrossTenantSpoofError(event.message, { model, operation, expectedTenantId });
     }
   };
 
-  const ownedBy = (row: Record<string, unknown>, target: string, passes: readonly ScopePass[]): boolean =>
+  const ownedBy = (
+    row: Record<string, unknown>,
+    target: string,
+    passes: readonly ScopePass[]
+  ): boolean =>
     passes.every(
       (p) =>
         !isModelScoped(target, p.config) ||
         Object.entries(
-          buildTenantPredicate(p.config.tenantField, p.id, p.config.secondaryTenantField, p.secondaryId)
+          buildTenantPredicate(
+            p.config.tenantField,
+            p.id,
+            p.config.secondaryTenantField,
+            p.secondaryId
+          )
         ).every(([field, id]) => row[field] === id)
     );
 
@@ -412,7 +442,13 @@ export function createPrismaScopeExtension(
     const groups = new Map<string, SchemaForeignKey[]>();
     for (const ref of refs) {
       if (!ref.target) {
-        blockWrite(cfg, model, operation, id, `Foreign key "${ref.field}" is written in a form that cannot be verified; set all its columns to plain values.`);
+        blockWrite(
+          cfg,
+          model,
+          operation,
+          id,
+          `Foreign key "${ref.field}" is written in a form that cannot be verified; set all its columns to plain values.`
+        );
         continue;
       }
       const key = `${ref.model}\0${Object.keys(ref.target).join()}`;
@@ -425,21 +461,37 @@ export function createPrismaScopeExtension(
       const fields = Object.keys(group[0]!.target!);
       const delegate = findDelegate(verifyClient, target);
       if (typeof delegate?.findMany !== 'function') {
-        blockWrite(cfg, model, operation, id, `Cannot verify foreign key "${group[0]!.field}": model "${target}" is not available on the client.`);
+        blockWrite(
+          cfg,
+          model,
+          operation,
+          id,
+          `Cannot verify foreign key "${group[0]!.field}": model "${target}" is not available on the client.`
+        );
         continue;
       }
       const where =
         fields.length === 1
           ? { [fields[0]!]: { in: [...new Set(group.map((r) => r.target![fields[0]!]))] } }
           : { OR: group.map((r) => r.target) };
-      const select = { ...ownerSelect(target, passes), ...Object.fromEntries(fields.map((f) => [f, true])) };
+      const select = {
+        ...ownerSelect(target, passes),
+        ...Object.fromEntries(fields.map((f) => [f, true])),
+      };
       const rows = (await delegate.findMany({ where, select })) as Array<Record<string, unknown>>;
-      const keyOf = (row: Readonly<Record<string, unknown>>): string => fields.map((f) => String(row[f])).join('\0');
+      const keyOf = (row: Readonly<Record<string, unknown>>): string =>
+        fields.map((f) => String(row[f])).join('\0');
       const owned = new Map(rows.map((row) => [keyOf(row), ownedBy(row, target, passes)]));
       for (const ref of group) {
         // Rows created earlier in the same batch are not visible yet; the database checks those keys.
         if (owned.get(keyOf(ref.target!)) ?? inBatch) continue;
-        blockWrite(cfg, model, operation, id, `Foreign key "${ref.field}" references a "${target}" record outside tenant "${id}".`);
+        blockWrite(
+          cfg,
+          model,
+          operation,
+          id,
+          `Foreign key "${ref.field}" references a "${target}" record outside tenant "${id}".`
+        );
       }
     }
   };
@@ -457,7 +509,13 @@ export function createPrismaScopeExtension(
     if (relations.length === 0) return;
     const delegate = model ? findDelegate(verifyClient, model) : undefined;
     if (typeof delegate?.findUnique !== 'function') {
-      blockWrite(cfg, model, operation, id, `Cannot check the rows behind "${relations[0]!.name}": pass the client via scopePrisma(prisma, config).`);
+      blockWrite(
+        cfg,
+        model,
+        operation,
+        id,
+        `Cannot check the rows behind "${relations[0]!.name}": pass the client via scopePrisma(prisma, config).`
+      );
       return;
     }
     const select = Object.fromEntries(
@@ -466,21 +524,45 @@ export function createPrismaScopeExtension(
         const foreign = passes
           .filter((p) => isModelScoped(rel.model, p.config))
           .map((p) => ({
-            NOT: buildTenantPredicate(p.config.tenantField, p.id, p.config.secondaryTenantField, p.secondaryId),
+            NOT: buildTenantPredicate(
+              p.config.tenantField,
+              p.id,
+              p.config.secondaryTenantField,
+              p.secondaryId
+            ),
           }));
-        return [rel.name, rel.many ? { where: { OR: foreign }, select: owner, take: 1 } : { select: owner }];
+        return [
+          rel.name,
+          rel.many ? { where: { OR: foreign }, select: owner, take: 1 } : { select: owner },
+        ];
       })
     );
-    const row = (await delegate.findUnique({ where: where as Record<string, unknown>, select })) as Record<string, unknown> | null;
+    const row = (await delegate.findUnique({
+      where: where as Record<string, unknown>,
+      select,
+    })) as Record<string, unknown> | null;
     for (const rel of relations) {
       const current = row?.[rel.name];
-      const attached = (Array.isArray(current) ? current : [current]) as Array<Record<string, unknown> | null | undefined>;
+      const attached = (Array.isArray(current) ? current : [current]) as Array<
+        Record<string, unknown> | null | undefined
+      >;
       if (attached.every((r) => !r || ownedBy(r, rel.model, passes))) continue;
-      blockWrite(cfg, model, operation, id, `Relation "${rel.name}" holds a "${rel.model}" record outside tenant "${id}" that this write would change.`);
+      blockWrite(
+        cfg,
+        model,
+        operation,
+        id,
+        `Relation "${rel.name}" holds a "${rel.model}" record outside tenant "${id}" that this write would change.`
+      );
     }
   };
 
-  const checkWhereSpoof = (pass: ScopePass, model: string | undefined, operation: string, where: unknown): void => {
+  const checkWhereSpoof = (
+    pass: ScopePass,
+    model: string | undefined,
+    operation: string,
+    where: unknown
+  ): void => {
     const { config: cfg, id, secondaryId } = pass;
     const spoof = inspectWhereForSpoofing(
       where,
@@ -521,7 +603,8 @@ export function createPrismaScopeExtension(
     }
     // Prisma 5+ accepts extra filters next to the unique selector, so lookups stay lookups: no
     // rewrite to findFirst on another client that would escape the caller's transaction.
-    const wrap = lookup || UNIQUE_MUTATIONS.has(operation) ? wrapWhereUniqueStrict : wrapWhereStrict;
+    const wrap =
+      lookup || UNIQUE_MUTATIONS.has(operation) ? wrapWhereUniqueStrict : wrapWhereStrict;
     return wrap(where, cfg.tenantField, id, cfg.secondaryTenantField, secondaryId);
   };
 
@@ -558,7 +641,11 @@ export function createPrismaScopeExtension(
     for (const key of ['data', 'create', 'update'] as const) {
       if (args[key] === undefined) continue;
       const creates = key === 'create' || (key === 'data' && CREATE_OPERATIONS.has(operation));
-      const guard = !root ? guardNestedRelationWritesOnly : creates ? guardWriteData : guardMutationData;
+      const guard = !root
+        ? guardNestedRelationWritesOnly
+        : creates
+          ? guardWriteData
+          : guardMutationData;
       next[key] = guard(args[key], cfg.tenantField, id, writeOpts);
     }
 
@@ -585,12 +672,22 @@ export function createPrismaScopeExtension(
           message: `Cannot verify the cursor on "${target}": pass the client via scopePrisma(prisma, config).`,
         });
         if (cfg.mode === 'enforce') {
-          throw new CrossTenantSpoofError(event.message, { model: target, operation, expectedTenantId: id });
+          throw new CrossTenantSpoofError(event.message, {
+            model: target,
+            operation,
+            expectedTenantId: id,
+          });
         }
         continue;
       }
       const owned = await delegate.findUnique({
-        where: wrapWhereUniqueStrict(node.cursor, cfg.tenantField, id, cfg.secondaryTenantField, secondaryId),
+        where: wrapWhereUniqueStrict(
+          node.cursor,
+          cfg.tenantField,
+          id,
+          cfg.secondaryTenantField,
+          secondaryId
+        ),
         select: { [cfg.tenantField]: true },
       });
       if (owned) continue;
@@ -648,7 +745,9 @@ export function createPrismaScopeExtension(
     }
 
     const safeArgs = (materialize(params.args) ?? {}) as Record<string, unknown>;
-    const mode = hasModeOverrides ? resolveEffectiveMode(model, resolved, operation) : resolved.mode;
+    const mode = hasModeOverrides
+      ? resolveEffectiveMode(model, resolved, operation)
+      : resolved.mode;
     const opConfig = mode === resolved.mode ? resolved : { ...resolved, mode };
     const scoped = isModelScoped(model, opConfig);
 
@@ -713,7 +812,10 @@ export function createPrismaScopeExtension(
         message: `Operation ${model}.${operation}() is not supported by scopemw and is blocked on scoped models.`,
       });
       if (opConfig.mode === 'enforce') {
-        throw new RawQueryBlockedError(operation, event.message, { model, expectedTenantId: ctx.tenantId });
+        throw new RawQueryBlockedError(operation, event.message, {
+          model,
+          expectedTenantId: ctx.tenantId,
+        });
       }
       return query(safeArgs);
     }
@@ -740,8 +842,12 @@ export function createPrismaScopeExtension(
     }
 
     const verifyClient = clientForQuery(client, params);
-    const payloads = [safeArgs.data, safeArgs.create, safeArgs.update].filter((p) => p !== undefined);
-    const detected = payloads.flatMap((payload) => collectSchemaForeignKeys(payload, model, opConfig));
+    const payloads = [safeArgs.data, safeArgs.create, safeArgs.update].filter(
+      (p) => p !== undefined
+    );
+    const detected = payloads.flatMap((payload) =>
+      collectSchemaForeignKeys(payload, model, opConfig)
+    );
     if (hasForeignKeys) {
       for (const payload of payloads) {
         await runForeignKeyCheck(
@@ -767,10 +873,20 @@ export function createPrismaScopeExtension(
     const injectedRoot: string[][] = [];
     passes.forEach((pass, i) => {
       nextArgs = guardArgs(nextArgs, pass, model, operation, trackers[i]!);
-      if (!pass.root || pass.config.mode !== 'enforce' || pass.config.uniqueStrategy !== 'post-check') return;
+      if (
+        !pass.root ||
+        pass.config.mode !== 'enforce' ||
+        pass.config.uniqueStrategy !== 'post-check'
+      )
+        return;
       if (!LOOKUP_OPERATIONS.has(operation)) return;
       const fields = Object.keys(
-        buildTenantPredicate(pass.config.tenantField, pass.id, pass.config.secondaryTenantField, pass.secondaryId)
+        buildTenantPredicate(
+          pass.config.tenantField,
+          pass.id,
+          pass.config.secondaryTenantField,
+          pass.secondaryId
+        )
       );
       for (const field of fields) {
         if (isPlainObject(nextArgs.select) && !nextArgs.select[field]) {
@@ -844,7 +960,9 @@ export async function withPrismaRls<TClient extends PrismaLikeClient, TResult>(
 
   const runTx = async (tx: PrismaLikeClient): Promise<TResult> => {
     if (typeof tx.$executeRaw !== 'function') {
-      throw new MissingScopeContextError('Prisma transaction client does not expose $executeRaw().');
+      throw new MissingScopeContextError(
+        'Prisma transaction client does not expose $executeRaw().'
+      );
     }
     const sqlStrings = Object.assign(['SELECT set_config(', ', ', ', true)'], {
       raw: ['SELECT set_config(', ', ', ', true)'],

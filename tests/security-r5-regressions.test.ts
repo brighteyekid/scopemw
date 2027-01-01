@@ -95,7 +95,9 @@ function createPrismaRlsTraceMock() {
               trace.push(`${label}:$queryRawTyped`);
               return [a];
             };
-            return rawHandler ? rawHandler({ operation: '$queryRawTyped', args: typedSql, query: run }) : run(typedSql);
+            return rawHandler
+              ? rawHandler({ operation: '$queryRawTyped', args: typedSql, query: run })
+              : run(typedSql);
           },
           $runCommandRaw: async (cmd: unknown) => {
             const rawHandler = ext?.query?.$allOperations;
@@ -103,7 +105,9 @@ function createPrismaRlsTraceMock() {
               trace.push(`${label}:$runCommandRaw`);
               return a;
             };
-            return rawHandler ? rawHandler({ operation: '$runCommandRaw', args: cmd, query: run }) : run(cmd);
+            return rawHandler
+              ? rawHandler({ operation: '$runCommandRaw', args: cmd, query: run })
+              : run(cmd);
           },
           $executeRaw: async () => {
             trace.push(`${label}:$executeRaw`);
@@ -149,7 +153,10 @@ describe('FIX_R5 Security Regressions', () => {
     );
 
     assert.equal(row.id, 'inv_1');
-    assert.ok(trace.includes('tx:invoice.findUnique'), `Expected tx:invoice.findUnique in trace: ${trace.join(', ')}`);
+    assert.ok(
+      trace.includes('tx:invoice.findUnique'),
+      `Expected tx:invoice.findUnique in trace: ${trace.join(', ')}`
+    );
     assert.ok(
       !trace.some((entry) => entry.startsWith('root-UNWRAPPED:')),
       `findUnique escaped to root prisma: ${trace.join(', ')}`
@@ -326,7 +333,10 @@ describe('FIX_R5 Security Regressions', () => {
     const guardedDb = scopePrisma(root, {});
 
     await withTenant('org_a', async () => {
-      await assert.rejects(() => guardedDb.$queryRawTyped({ sql: 'SELECT 1' }), RawQueryBlockedError);
+      await assert.rejects(
+        () => guardedDb.$queryRawTyped({ sql: 'SELECT 1' }),
+        RawQueryBlockedError
+      );
       await assert.rejects(() => guardedDb.$runCommandRaw({ ping: 1 }), RawQueryBlockedError);
 
       const res1 = await unsafeBypass(
@@ -498,10 +508,7 @@ describe('FIX_R5 Security Regressions', () => {
     const { root } = createPrismaRlsTraceMock();
     const guardedDb = scopePrisma(root, {});
     await withTenant('org_a', async () => {
-      await assert.rejects(
-        () => guardedDb.invoice.findFirst({ where }),
-        CrossTenantSpoofError
-      );
+      await assert.rejects(() => guardedDb.invoice.findFirst({ where }), CrossTenantSpoofError);
     });
   });
 });

@@ -4,20 +4,38 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  verify:
+  lint:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+
+  test:
+    name: Test (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        node-version: [18, 20, 22]
-
+        node: [18, 20, 22, 24]
     services:
       postgres:
         image: postgres:16
@@ -30,48 +48,69 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: ${{ matrix.node }}
           cache: npm
-
       - run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
-
+      - run: npm run build
       - name: Unit, regression and fuzz tests
         run: npm run test:unit
-
-      - name: Real database and RLS integration tests
+      - name: Prisma, Drizzle and PostgreSQL integration tests
         run: npm run test:integration
-
-      - name: Consumer smoke test (ESM, CommonJS, types, package contents, size)
+      - name: Install the packed tarball (ESM, CommonJS, types, size)
         run: npm run smoke
-
       - name: Runnable example
         run: npm run example:smoke
-
       - name: Attack matrix on real Prisma
         run: npm run bench:compare
-
       - name: Benchmark gate
         env:
-          SCOPEMW_BENCH_ASYNC_BUDGET_NS: '16000'
+          SCOPEMW_BENCH_ASYNC_BUDGET_NS: '16000' # shared runners are about half as fast
         run: npm run bench
 
-      - name: Are the types wrong?
-        if: matrix.node-version == 22
-        run: npm run test:attw
-
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run build
+      - run: npm run test:attw
       - run: npm pack --dry-run
+
+  website:
+    name: Website
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci --prefix website
+      - run: npm run typecheck --prefix website
+      - run: npm run build --prefix website
+
+  # A single check for branch protection to require.
+  ci-ok:
+    name: CI passed
+    if: always()
+    needs: [lint, test, package, website]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: exit 1
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')

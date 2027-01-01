@@ -9,13 +9,16 @@ import {
 import { MissingScopeContextError } from '../errors.js';
 import type { TenantContext } from '../types.js';
 
-export { getScopeContext, requireTenantId, unsafeBypass, unsafeSwitchTenant, withScope, withTenant };
+export {
+  getScopeContext,
+  requireTenantId,
+  unsafeBypass,
+  unsafeSwitchTenant,
+  withScope,
+  withTenant,
+};
 
-export type ResolvedTenantInput =
-  | string
-  | Omit<TenantContext, 'bypass'>
-  | null
-  | undefined;
+export type ResolvedTenantInput = string | Omit<TenantContext, 'bypass'> | null | undefined;
 
 export type TenantResolver<TReq = unknown> = (
   req: TReq
@@ -235,9 +238,7 @@ export function withTenantAction<TArgs extends unknown[], TResult>(
   return async (...args: TArgs): Promise<TResult> => {
     const resolved = await resolveTenant(...args);
     if (!isValidResolved(resolved)) {
-      throw new MissingScopeContextError(
-        'Tenant context could not be resolved for Server Action.'
-      );
+      throw new MissingScopeContextError('Tenant context could not be resolved for Server Action.');
     }
     return runWithResolved(resolved, () => serverActionFn(...args));
   };

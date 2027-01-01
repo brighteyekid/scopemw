@@ -168,7 +168,10 @@ describe('guard engine', () => {
     });
 
     it('strips prototype pollution keys when cloning', () => {
-      const polluted = JSON.parse('{"id":"1","__proto__":{"isAdmin":true}}') as Record<string, unknown>;
+      const polluted = JSON.parse('{"id":"1","__proto__":{"isAdmin":true}}') as Record<
+        string,
+        unknown
+      >;
       const wrapped = wrapWhereStrict(polluted, 'tenantId', 'org_a');
       const inner = (wrapped.AND as Record<string, unknown>[])[0]!;
       assert.equal(Object.prototype.hasOwnProperty.call(inner, '__proto__'), false);
@@ -287,7 +290,12 @@ describe('guard engine', () => {
   describe('assertOwnership', () => {
     it('passes matching single records, arrays, and nested relations', () => {
       const rows = [
-        { id: '1', tenantId: 'org_a', createdAt: new Date(), items: [{ id: 'i1', tenantId: 'org_a' }] },
+        {
+          id: '1',
+          tenantId: 'org_a',
+          createdAt: new Date(),
+          items: [{ id: 'i1', tenantId: 'org_a' }],
+        },
       ];
       assert.equal(assertOwnership(rows, 'tenantId', 'org_a'), rows);
       assert.equal(assertOwnership(null, 'tenantId', 'org_a'), null);
@@ -296,7 +304,10 @@ describe('guard engine', () => {
     it('FIX-01 & FIX-02 & FIX-03: enforces requireTenantField, maxDepth fail-closed, and secondaryTenantField', () => {
       // Missing tenantField fails closed when requireTenantField=true
       assert.throws(
-        () => assertOwnership({ id: '1', pii: 'secret' }, 'tenantId', 'org_a', { requireTenantField: true }),
+        () =>
+          assertOwnership({ id: '1', pii: 'secret' }, 'tenantId', 'org_a', {
+            requireTenantField: true,
+          }),
         OwnershipMismatchError
       );
 

@@ -78,6 +78,10 @@ try {
         exp.expressScopeMiddleware, fast.fastifyScopeHook, hono.honoScopeMiddleware, next.withTenantAction
       ];
       if (fns.some((fn) => typeof fn !== 'function')) throw new Error('Missing CJS export');
+      for (const [name, error] of Object.entries(root)) {
+        if (!name.endsWith('Error') || name === 'ScopeError') continue;
+        if (new error('message').name !== name) throw new Error('Minified error name: ' + name);
+      }
       console.log('CJS smoke test: PASS (8 entrypoints verified, 0 internal leaks)');
       `,
     ],
@@ -87,7 +91,10 @@ try {
   // Type resolution for ESM and CommonJS consumers under every supported moduleResolution
   const subpaths = ['', '/prisma', '/drizzle', '/http', '/express', '/fastify', '/hono', '/next'];
   const source = subpaths
-    .map((p, i) => `import { withTenant as t${i} } from 'scopemw${p}';\nconst r${i}: number = t${i}('a', () => 1);\nvoid r${i};`)
+    .map(
+      (p, i) =>
+        `import { withTenant as t${i} } from 'scopemw${p}';\nconst r${i}: number = t${i}('a', () => 1);\nvoid r${i};`
+    )
     .join('\n');
   for (const file of ['esm.mts', 'cjs.cts']) fs.writeFileSync(path.join(tmpDir, file), source);
   for (const [module, moduleResolution] of [
@@ -99,9 +106,18 @@ try {
       process.execPath,
       [
         path.join(repoDir, 'node_modules/typescript/bin/tsc'),
-        '--noEmit', '--strict', '--target', 'ES2022', '--types', 'node',
-        '--typeRoots', path.join(repoDir, 'node_modules/@types'),
-        '--module', module, '--moduleResolution', moduleResolution,
+        '--noEmit',
+        '--strict',
+        '--target',
+        'ES2022',
+        '--types',
+        'node',
+        '--typeRoots',
+        path.join(repoDir, 'node_modules/@types'),
+        '--module',
+        module,
+        '--moduleResolution',
+        moduleResolution,
         ...(module === 'ESNext' ? ['esm.mts'] : ['esm.mts', 'cjs.cts']),
       ],
       { cwd: tmpDir, stdio: 'inherit' }
@@ -109,7 +125,9 @@ try {
   }
   console.log('Type smoke test: PASS (8 entrypoints under NodeNext, Node16 and Bundler)');
 
-  const stray = packInfo.files.map((f) => f.path).filter((f) => !/^(dist\/(esm|cjs)\/|README\.md$|LICENSE$|package\.json$)/.test(f));
+  const stray = packInfo.files
+    .map((f) => f.path)
+    .filter((f) => !/^(dist\/(esm|cjs)\/|README\.md$|LICENSE$|package\.json$)/.test(f));
   if (stray.length > 0) throw new Error(`Unexpected files in tarball: ${stray.join(', ')}`);
   const deps = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8')).dependencies;
   if (Object.keys(deps ?? {}).length > 0) throw new Error('Runtime dependencies are not allowed');
