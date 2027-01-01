@@ -160,7 +160,7 @@
     "@types/express": "^5.0.6",
     "@types/node": "^20.17.0",
     "@types/pg": "^8.23.1",
-    "better-sqlite3": "^11.10.0",
+    "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
